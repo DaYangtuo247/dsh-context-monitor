@@ -11,6 +11,9 @@
  *   POST /api/context-lens/skill      { sessionId, name } -> one skill's full instructions
  *   POST /api/context-lens/tool       { sessionId, name } -> one tool's full description and parameters
  *   POST /api/context-lens/sessions   {}                 -> live sessions the Host currently holds
+ *   POST /api/context-lens/stats      { sessionId }      -> usage, cost, token mix, timing, events and file activity of one session
+ *   POST /api/context-lens/insights   {}                 -> the same numbers for every session (sessionQuery), for the insights page
+ *   POST /api/context-lens/fleet      { sessionId }      -> the session's agent family: top ancestor and all descendants
  *   POST /api/context-lens/analyze-*  {...}              -> an on-demand, session-independent model analysis of the context (manual start only)
  *
  * Numbers come from the `tokenMeter` service (the same measurement compaction
@@ -409,6 +412,24 @@ export function apply(ctx) {
     const agent = r && (r.agent || (r.session ? r : undefined))
     if (r && r.error) resumeErrors.set(id, String(r.error.message || r.error))
     return (agent && agent.session) || getSession(id)
+  }
+  /**
+   * Run a synchronous read over a session: the live Session when the Host has (or can resume) it,
+   * else a read-only prepared copy from sessionQuery. Sub-agent logs are owned by their routing and
+   * cannot be resumed here, but they can be read. The getter must not keep the Session.
+   */
+  const viewSession = async (sessionId, read) => {
+    const live = await getLiveSession(sessionId)
+    if (live) return { value: read(live) }
+    const q = queryRef.current
+    if (typeof sessionId !== 'string' || !sessionId || !q || typeof q.inspectSession !== 'function') return undefined
+    try {
+      return { value: await q.inspectSession(sessionId, read), cold: true }
+    } catch (e) {
+      const prev = resumeErrors.get(sessionId)
+      resumeErrors.set(sessionId, (prev ? prev + '; ' : '') + 'read: ' + ((e && e.message) || e))
+      return undefined
+    }
   }
   const unavailable = (sessionId) => {
     const why = resumeErrors.get(sessionId) || ''
@@ -1704,8 +1725,7 @@ export function apply(ctx) {
     // the prompt the model read, as one Markdown document (for copying or diffing)
     'prompt-text': async (req) => {
       const { sessionId, cut } = await body(req)
-      const session = await getLiveSession(sessionId)
-      if (!session) return unavailable(sessionId)
+      const r = await viewSession(sessionId, (session) => {
       const b = breakdown(session)
       const nodes = (b.nodes || []).filter((n) => typeof cut !== 'number' || n.seq < cut)
       const sys = nodes.filter((n) => n.category === 'system')
@@ -1723,14 +1743,18 @@ export function apply(ctx) {
       const tools = safe(() => session.requestHeader())?.tools || []
       if (tools.length) add(`tool definitions (${tools.length})`, tools.map((x) => `- ${x.name}: ${clip(x.description, 300)}`).join('\n'))
       for (const n of rest) add(`#${n.seq} ${n.category}${n.tool ? ' ' + n.tool : ''} (${Math.round(n.tokensCal)} tok)`, partsText(safe(() => nodeDetail(session, n.seq))))
-      return ok({ text: out.join('\n\n'), chars: total, count: nodes.length, truncated })
+      return { text: out.join('\n\n'), chars: total, count: nodes.length, truncated }
+      })
+      return r ? ok(r.value) : unavailable(sessionId)
     },
     'analyze-preview': async (req) => {
       const { sessionId, include, question, history } = await body(req)
-      const session = await getLiveSession(sessionId)
-      if (!session) return unavailable(sessionId)
-      const built = buildAnalysis(session, { question: question || '', history, include })
-      return ok({ ready: !!llmRef.current, provider: built.provider, model: built.model, tokens: built.tokens })
+      const r = await viewSession(sessionId, (session) => {
+        const built = buildAnalysis(session, { question: question || '', history, include })
+        return { provider: built.provider, model: built.model, tokens: built.tokens }
+      })
+      if (!r) return unavailable(sessionId)
+      return ok({ ready: !!llmRef.current, ...r.value })
     },
     'analyze-start': async (req) => {
       const { sessionId, question, history, include, lang, deep } = await body(req)
@@ -1754,22 +1778,19 @@ export function apply(ctx) {
     },
     breakdown: async (req) => {
       const { sessionId } = await body(req)
-      const session = await getLiveSession(sessionId)
-      if (!session) return unavailable(sessionId)
-      return ok(breakdown(session))
+      const r = await viewSession(sessionId, (session) => breakdown(session))
+      return r ? ok(r.value) : unavailable(sessionId)
     },
     node: async (req) => {
       const { sessionId, seq } = await body(req)
-      const session = await getLiveSession(sessionId)
-      if (!session) return unavailable(sessionId)
-      const detail = typeof seq === 'number' ? nodeDetail(session, seq) : undefined
-      return detail ? ok(detail) : fail('node-not-found', `no event at seq ${seq}`)
+      const r = await viewSession(sessionId, (session) => (typeof seq === 'number' ? nodeDetail(session, seq) : undefined))
+      if (!r) return unavailable(sessionId)
+      return r.value ? ok(r.value) : fail('node-not-found', `no event at seq ${seq}`)
     },
     flow: async (req) => {
       const { sessionId } = await body(req)
-      const session = await getLiveSession(sessionId)
-      if (!session) return unavailable(sessionId)
-      return ok(flow(session))
+      const r = await viewSession(sessionId, (session) => flow(session))
+      return r ? ok(r.value) : unavailable(sessionId)
     },
     sources: async (req) => {
       const { sessionId } = await body(req)
@@ -1787,9 +1808,9 @@ export function apply(ctx) {
     },
     tool: async (req) => {
       const { sessionId, name: toolName } = await body(req)
-      const session = await getLiveSession(sessionId)
-      if (!session) return unavailable(sessionId)
-      const tool = (safe(() => session.requestHeader())?.tools || []).find((x) => x?.name === toolName)
+      const r = await viewSession(sessionId, (session) => (safe(() => session.requestHeader())?.tools || []).find((x) => x?.name === toolName))
+      if (!r) return unavailable(sessionId)
+      const tool = r.value
       if (!tool) return fail('tool-not-found', `no tool "${toolName}" in the request header`)
       const schema = tool.parameters && typeof tool.parameters === 'object' ? tool.parameters : {}
       const required = new Set(Array.isArray(schema.required) ? schema.required : [])
@@ -1809,6 +1830,113 @@ export function apply(ctx) {
       })
     },
     sessions: async () => ok(listSessions()),
+    stats: async (req) => {
+      const { sessionId } = await body(req)
+      const r = await viewSession(sessionId, (session) => {
+        const events = safe(() => session.snapshotEvents(), []) || []
+        const header = safe(() => session.header, {}) || {}
+        return { header, S: foldSession(events, { ...header, id: sessionId }, safe(() => session.inheritedEventCount, 0) || 0, { details: true }) }
+      })
+      if (!r) return unavailable(sessionId)
+      const { header, S } = r.value
+      const cwd = header.cwd
+      const rel = (p) => (cwd && path.isAbsolute(p) && p.startsWith(cwd + path.sep) ? p.slice(cwd.length + 1) : p)
+      const files = Object.values(S.files).map((f) => ({ ...f, display: rel(f.path), abs: path.isAbsolute(f.path) ? f.path : cwd ? path.join(cwd, f.path) : f.path }))
+        .sort((a, b) => b.last - a.last)
+      // children and parent: their own totals, from the shared fold cache when it is there
+      const kids = []
+      for (const c of S.children) {
+        const f = await foldOf(c.id).catch(() => null)
+        kids.push({ ...c, title: f?.title || c.label, usage: f?.usage, cost: f?.cost, costKnown: f?.costKnown, steps: f?.steps, lastPrompt: f?.lastPrompt, running: f?.running })
+      }
+      const parent = S.parent ? await foldOf(S.parent).catch(() => null) : null
+      return ok({ ...S, files, children: kids, parentInfo: parent ? { id: parent.id, title: parent.title } : null, cnyPerUsd: CNY_PER_USD, now: Date.now() })
+    },
+    insights: async () => {
+      const all = await foldAll()
+      if (!all) return fail('no-session-query', 'sessionQuery service unavailable')
+      return ok({ sessions: all, now: Date.now(), cnyPerUsd: CNY_PER_USD })
+    },
+    fleet: async (req) => {
+      const { sessionId } = await body(req)
+      const fam = await family(sessionId)
+      if (!fam) return fail('no-session-query', 'sessionQuery service unavailable')
+      return ok({ ...fam, focus: sessionId, now: Date.now(), cnyPerUsd: CNY_PER_USD })
+    },
+  }
+
+  // ---- folds shared by the insights and fleet pages, re-read only when a session may have changed
+  const folds = new Map()
+  let scanning = null
+  const readFold = async (id) => {
+    const q = queryRef.current
+    if (!q || typeof q.readSession !== 'function') throw new Error('sessionQuery unavailable')
+    const snap = await q.readSession(id)
+    const header = { ...(snap?.session || {}), id }
+    return foldBrief(foldSession(snap?.events || [], header, snap?.inheritedEventCount || 0))
+  }
+  const fresh = (c, live) => c && !((live || c.live) && Date.now() - c.at > 15000)
+  const foldOf = async (id, live = undefined) => {
+    const c = folds.get(id)
+    const isLive = live ?? !!getSession(id)
+    if (fresh(c, isLive)) return c.fold
+    const fold = await readFold(id)
+    folds.set(id, { fold, live: isLive, at: Date.now() })
+    return fold
+  }
+  const listRecords = async () => {
+    const q = queryRef.current
+    if (!q || typeof q.listSessions !== 'function') return null
+    const recs = await q.listSessions()
+    return Array.isArray(recs) ? recs.filter((r) => r?.header?.id) : []
+  }
+  const foldAll = async () => {
+    if (scanning) return scanning
+    scanning = (async () => {
+      const recs = await listRecords()
+      if (!recs) return null
+      const pending = recs.filter((r) => !fresh(folds.get(r.header.id), !!r.live))
+      let cur = 0
+      const worker = async () => {
+        while (cur < pending.length) {
+          const r = pending[cur++]
+          try { await foldOf(r.header.id, !!r.live) } catch (e) {
+            const h0 = r.header
+            folds.set(h0.id, { fold: { id: h0.id, cwd: h0.cwd, createdAt: h0.createdAt, parent: h0.parentSession || null, error: errorText(e) }, live: !!r.live, at: Date.now() })
+          }
+        }
+      }
+      await Promise.all(Array.from({ length: Math.min(4, pending.length) }, worker))
+      return recs.map((r) => ({ ...folds.get(r.header.id)?.fold, live: !!r.live }))
+    })().finally(() => { scanning = null })
+    return scanning
+  }
+  /** The agent family of a session: its top ancestor and every descendant, each with its fold. */
+  const family = async (sessionId) => {
+    const recs = await listRecords()
+    if (!recs) return null
+    const byId = new Map(recs.map((r) => [r.header.id, r]))
+    let root = sessionId
+    for (let i = 0; i < 20; i++) {
+      const p = byId.get(root)?.header?.parentSession
+      if (!p || !byId.has(p)) break
+      root = p
+    }
+    const kids = new Map()
+    for (const r of recs) {
+      const p = r.header.parentSession
+      if (p) { if (!kids.has(p)) kids.set(p, []); kids.get(p).push(r.header.id) }
+    }
+    const order = []
+    const walk = (id, depth) => { order.push({ id, depth }); for (const k of kids.get(id) || []) if (order.length < 200) walk(k, depth + 1) }
+    walk(root, 0)
+    const members = []
+    for (const { id, depth } of order) {
+      const r = byId.get(id)
+      const f = await foldOf(id, !!r?.live).catch((e) => ({ id, error: errorText(e) }))
+      members.push({ ...f, id, depth, live: !!r?.live, running: !!r?.live && !!f?.running })
+    }
+    return { root, members }
   }
 
   // The skills registry and agents service are optional: read them while they are there.
@@ -1821,6 +1949,12 @@ export function apply(ctx) {
     const svc = inner.get('agents')
     agentsRef.current = svc
     inner.effect(() => () => { if (agentsRef.current === svc) agentsRef.current = undefined }, 'context-lens: agents ref')
+  })
+  const queryRef = { current: undefined }
+  ctx.inject(['sessionQuery'], (inner) => {
+    const svc = inner.get('sessionQuery')
+    queryRef.current = svc
+    inner.effect(() => () => { if (queryRef.current === svc) queryRef.current = undefined }, 'context-lens: sessionQuery ref')
   })
   ctx.inject(['skills'], (inner) => {
     const svc = inner.get('skills')
@@ -1850,4 +1984,278 @@ export function apply(ctx) {
       }), `context-lens: ${route} route`)
     }
   })
+}
+
+// ================================================================== session folds
+// One pass over a session log gives the numbers behind the session page's stats, token,
+// timing, event and file cards, the cross-session insights page and the fleet page.
+
+const MIX = ['system', 'tools', 'user', 'inject', 'skill', 'toolCalls', 'thinking', 'answers']
+/**
+ * USD per 1M tokens as [input, output, cacheRead, cacheWrite] (null = billed as input).
+ * DeepSeek rows of litellm's model_prices_and_context_window.json (MIT, Copyright (c) 2023 Berri AI),
+ * fetched 2026-11-09. A model not listed here gets no cost estimate.
+ */
+const PRICES = {
+  'deepseek-flash': [0.3, 1.2, 0.006, 0],
+  'deepseek-v4-flash': [0.3, 1.2, 0.006, 0],
+  'deepseek-v4-1-flash': [0.3, 1.2, 0.007, null],
+  'deepseek-chat': [0.28, 0.42, 0.028, null],
+  'deepseek-reasoner': [0.28, 0.42, 0.028, null],
+  'deepseek-coder': [0.14, 0.28, 0.014, null],
+  'deepseek-r1': [0.55, 2.19, 0.14, null],
+  'deepseek-v3': [0.27, 1.1, 0.07, 0],
+  'deepseek-v3-2': [0.28, 0.4, 0.028, null],
+}
+const CNY_PER_USD = 7.2
+const FILE_READ = /^(read|read_file|view|open|open_file|cat|rw_read_file|readfile)$/i
+const FILE_IMAGE = /^(read_image|view_image|image)$/i
+const FILE_WRITE = /^(edit|write|multi_edit|multiedit|str_replace_editor|str_replace|apply_patch|create_file|write_file|rw_write_file|notebook_edit)$/i
+const FILE_SEARCH = /^(grep|glob|search|find|find_files|rg|ripgrep|list_dir|ls|rw_search)$/i
+
+function priceOf(model) {
+  const m = String(model || '').toLowerCase().replace(/^.*\//, '')
+  if (PRICES[m]) return PRICES[m]
+  const k = Object.keys(PRICES).filter((p) => m.startsWith(p)).sort((a, b) => b.length - a.length)[0]
+  return k ? PRICES[k] : null
+}
+
+/** Estimated cost in CNY of one request's usage, or null when the model has no price. */
+function costOf(model, u) {
+  const p = priceOf(model)
+  if (!p) return null
+  const usd = (u.in || 0) * p[0] + (u.out || 0) * p[1] + (u.cr || 0) * (p[2] ?? p[0]) + (u.cw || 0) * (p[3] ?? p[0])
+  return usd / 1e6 * CNY_PER_USD
+}
+
+function dayKey(t) {
+  const d = new Date(t)
+  const p = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+}
+
+const lineCount = (s) => (s ? String(s).split('\n').length : 0)
+
+/** Time spent in each part of one streamed response, added into `T`. */
+function streamTiming(stream, stepStart, T) {
+  if (!Array.isArray(stream) || !stream.length) return
+  let first = Infinity
+  const open = []
+  for (const s of stream) {
+    const time = typeof s?.time === 'number' ? s.time : s?.time0
+    if (typeof time === 'number' && time < first) first = time
+    const c = s?.type === 'chunk' ? s.chunk : null
+    if (!c) continue
+    if (c.type === 'block-start') open.push({ kind: c.blockType, index: c.index, start: s.time })
+    else if (c.type === 'block-end') {
+      let i = open.findIndex((b) => b.index !== undefined && b.index === c.index)
+      if (i < 0) i = open.length - 1
+      const b = i >= 0 ? open.splice(i, 1)[0] : null
+      if (!b || typeof b.start !== 'number' || typeof s.time !== 'number') continue
+      const ms = Math.max(0, s.time - b.start)
+      T.genMs += ms
+      if (b.kind === 'reasoning') { T.thinking += ms; T.thinkBlocks++ }
+      else if (b.kind === 'text') { T.answer += ms; T.answerBlocks++ }
+      else { T.toolArgs += ms; T.argBlocks++ }
+    }
+  }
+  if (stepStart && Number.isFinite(first) && first >= stepStart) T.wait += first - stepStart
+}
+
+/**
+ * Fold one session log. `owned` is the index of the first event this session wrote itself
+ * (a fork inherits its parent's events; those count for the parent, not here).
+ */
+function foldSession(events, header = {}, owned = 0, opts = {}) {
+  const S = {
+    id: header.id, title: '', cwd: header.cwd, createdAt: header.createdAt,
+    parent: header.parentSession || null, origin: header.origin || '', depth: header.delegationDepth || 0,
+    lastTime: header.createdAt || 0, turns: 0, steps: 0, userInputs: 0, calls: 0, errors: 0,
+    tools: {}, programs: {}, skills: {}, usage: { in: 0, cr: 0, cw: 0, out: 0 }, cost: 0, costKnown: true, priced: 0,
+    byDay: {}, lastPrompt: 0, lastOutput: 0, model: '', provider: '', effort: '', contextWindow: 0,
+    mix: Object.fromEntries(MIX.map((k) => [k, 0])),
+    timing: { wait: 0, thinking: 0, answer: 0, toolArgs: 0, toolExec: 0, active: 0, other: 0, requests: 0, thinkBlocks: 0, answerBlocks: 0, argBlocks: 0, execs: 0, outTok: 0, genMs: 0 },
+    counts: { inject: 0, compact: 0, prune: 0, model: 0, skill: 0 },
+    ctxEvents: [], files: {}, children: [], notices: [], turnSpans: [], running: false, lastTurnReason: null,
+  }
+  const est = Object.fromEntries(MIX.map((k) => [k, 0]))
+  const callAt = new Map()
+  const callName = new Map()
+  let stepStart = 0
+  let turnStart = 0
+  let turn = 0
+  const pushEvent = (x) => { if (opts.details) S.ctxEvents.push(x) }
+  const fileOp = (e, d, a) => {
+    const name = String(d.name || '')
+    const op = FILE_IMAGE.test(name) ? 'image' : FILE_READ.test(name) ? 'read' : FILE_WRITE.test(name) ? 'write' : FILE_SEARCH.test(name) ? 'search' : null
+    if (!op) return
+    let p = a.path ?? a.file_path ?? a.filePath ?? a.file ?? a.target_file ?? a.notebook_path ?? a.filename ?? a.dir ?? a.directory
+    if (p === undefined && op === 'search') p = a.pattern ?? a.query ?? a.glob
+    if (p === undefined || p === null || p === '') return
+    p = String(p)
+    const f = S.files[p] || (S.files[p] = { path: p, read: 0, write: 0, search: 0, image: 0, add: 0, del: 0, last: 0, ops: [] })
+    f[op]++
+    let add = 0
+    let del = 0
+    if (op === 'write') {
+      const oldS = a.old_string ?? a.oldString ?? a.old_str ?? a.old ?? ''
+      const newS = a.new_string ?? a.newString ?? a.new_str ?? a.new ?? ''
+      if (oldS || newS) { del = lineCount(oldS); add = lineCount(newS) } else add = lineCount(a.content ?? a.file_text ?? a.text ?? '')
+      if (Array.isArray(a.edits)) for (const x of a.edits) { del += lineCount(x?.old_string ?? x?.oldString ?? ''); add += lineCount(x?.new_string ?? x?.newString ?? '') }
+    }
+    f.add += add
+    f.del += del
+    f.last = Math.max(f.last, e.time || 0)
+    if (f.ops.length < 60) f.ops.push({ op, tool: name, seq: e.seq, callId: d.callId, time: e.time, turn: d.turn, step: d.step, add, del })
+  }
+  for (let i = 0; i < events.length; i++) {
+    const e = events[i]
+    if (!e || e.type === 'session') continue
+    const mine = i >= owned
+    const d = e.data || {}
+    const t = e.time
+    if (typeof t === 'number' && t > S.lastTime) S.lastTime = t
+    switch (e.type) {
+      case 'session/title': if (d.title) S.title = String(d.title); break
+      case 'request/header': {
+        const c = d.header?.config || {}
+        if (c.model) S.model = c.model
+        if (c.provider) S.provider = c.provider
+        if (c.reasoningEffort) S.effort = c.reasoningEffort
+        est.tools = estText(json(d.header?.tools || []))
+        break
+      }
+      case 'request/context': if (d.contextWindow) S.contextWindow = d.contextWindow; if (d.model) S.model = d.model; break
+      case 'model/selection':
+        if (S.model && d.model && d.model !== S.model) {
+          if (mine) S.counts.model++
+          pushEvent({ kind: 'model', seq: e.seq, time: t, turn, label: `${S.model} → ${d.model}`, tokens: 0 })
+        }
+        if (d.model) S.model = d.model
+        if (d.reasoningEffort) S.effort = d.reasoningEffort
+        break
+      case 'system/message': est.system = estText(messageText(d.message)); break
+      case 'turn/start': turn = d.turn ?? turn + 1; if (mine) { S.turns++; turnStart = t } break
+      case 'turn/end':
+        S.lastTurnReason = d.reason?.kind || 'done'
+        if (turnStart && mine) { S.turnSpans.push([turnStart, t, d.turn ?? turn, S.lastTurnReason]); S.timing.active += Math.max(0, t - turnStart) }
+        turnStart = 0
+        break
+      case 'step/start': if (mine) S.steps++; stepStart = t; break
+      case 'user/message':
+      case 'developer/message': {
+        const m = e.type === 'developer/message' ? d.message || {} : d
+        const src = m.source || {}
+        const tok = estText(messageText(m))
+        if (e.type === 'user/message' && (src.kind ?? 'user') === 'user') { if (mine) S.userInputs++; est.user += tok; break }
+        const skill = /skill/i.test(String(src.kind || ''))
+        est[skill ? 'skill' : 'inject'] += tok
+        if (mine) S.counts[skill ? 'skill' : 'inject']++
+        pushEvent({ kind: skill ? 'skill' : 'inject', seq: e.seq, time: t, turn, label: [src.kind, src.form].filter(Boolean).join(' · ') || e.type, tokens: tok })
+        break
+      }
+      case 'agent/inbox/spliced':
+        for (const m of d.inserted || []) {
+          const src = m?.source || {}
+          if (src.senderSessionId && mine) S.notices.push({ time: t, from: src.senderSessionId, kind: src.kind, summary: oneLine(src.summary || '', 160), stop: src.stopReason })
+        }
+        break
+      case 'subagent/catalog':
+        if (d.childId && !S.children.some((c) => c.id === d.childId)) S.children.push({ id: d.childId, label: d.label, name: d.name, mode: d.mode, createdAt: d.childCreatedAt ?? t, turn })
+        break
+      case 'assistant/message': {
+        const m = d.message || {}
+        let th = 0
+        let an = 0
+        let tc = 0
+        for (const c of m.content || []) {
+          if (c.type === 'reasoning') th += estText(c.text)
+          else if (c.type === 'text') an += estText(c.text)
+          else if (c.type === 'tool-call') tc += estText(partText(c))
+        }
+        const u = d.usage
+        if (u && mine) {
+          const prompt = (u.inputTokens || 0) + (u.cacheReadTokens || 0) + (u.cacheWriteTokens || 0)
+          const out = u.outputTokens || 0
+          S.usage.in += u.inputTokens || 0
+          S.usage.cr += u.cacheReadTokens || 0
+          S.usage.cw += u.cacheWriteTokens || 0
+          S.usage.out += out
+          S.lastPrompt = prompt
+          S.lastOutput = out
+          const tot = MIX.reduce((a, k) => a + est[k], 0)
+          if (tot > 0) for (const k of MIX) S.mix[k] += prompt * est[k] / tot
+          else S.mix.system += prompt
+          const ot = th + an + tc
+          if (ot > 0) { S.mix.thinking += out * th / ot; S.mix.answers += out * an / ot; S.mix.toolCalls += out * tc / ot } else S.mix.answers += out
+          const model = m.source?.model || S.model
+          const c = costOf(model, { in: u.inputTokens, out, cr: u.cacheReadTokens, cw: u.cacheWriteTokens })
+          if (c === null) S.costKnown = false
+          else { S.cost += c; S.priced++ }
+          const b = S.byDay[dayKey(t)] || (S.byDay[dayKey(t)] = { tok: 0, cost: 0, steps: 0, cr: 0, prompt: 0 })
+          b.tok += prompt + out
+          b.cr += u.cacheReadTokens || 0
+          b.prompt += prompt
+          b.cost += c || 0
+          b.steps++
+          S.timing.requests++
+          S.timing.outTok += out
+          if (m.source?.model) S.model = m.source.model
+        }
+        est.thinking += th
+        est.answers += an
+        est.toolCalls += tc
+        if (mine) streamTiming(d.stream, stepStart, S.timing)
+        break
+      }
+      case 'tool/call': {
+        const name = String(d.name || '?')
+        callAt.set(d.callId, t)
+        callName.set(d.callId, name)
+        if (!mine) break
+        S.calls++
+        S.tools[name] = (S.tools[name] || 0) + 1
+        const a = parseArgs(d.arguments)
+        if (SHELL_TOOL.test(name)) for (const p of new Set(shellPrograms(String(a.command ?? a.cmd ?? '')))) S.programs[p] = (S.programs[p] || 0) + 1
+        if (/^skill$/i.test(name) && a.name) S.skills[a.name] = (S.skills[a.name] || 0) + 1
+        if (opts.details) fileOp(e, d, a)
+        break
+      }
+      case 'tool/result': {
+        const m = d.message || {}
+        const id = m.toolCallId ?? m.source?.callId
+        const tok = estText(messageText(m))
+        if (/^skill$/i.test(callName.get(id) || '')) est.skill += tok
+        else est.toolCalls += tok
+        if (!mine) break
+        if (m.isError) S.errors++
+        const at = callAt.get(id)
+        if (typeof at === 'number' && typeof t === 'number') { S.timing.toolExec += Math.max(0, t - at); S.timing.execs++ }
+        break
+      }
+      default:
+        if (/compact/i.test(e.type)) {
+          const before = ['user', 'inject', 'skill', 'toolCalls', 'thinking', 'answers'].reduce((a, k) => a + est[k], 0)
+          for (const k of ['user', 'inject', 'skill', 'toolCalls', 'thinking', 'answers']) est[k] = 0
+          const summary = estText(messageText(d.message || d.summary || d))
+          est.inject = summary
+          if (mine) S.counts.compact++
+          pushEvent({ kind: 'compact', seq: e.seq, time: t, turn, label: e.type, tokens: summary - before })
+        } else if (/prune|clear/i.test(e.type) && /context|tool|result/i.test(e.type)) {
+          if (mine) S.counts.prune++
+          pushEvent({ kind: 'prune', seq: e.seq, time: t, turn, label: e.type, tokens: 0 })
+        }
+    }
+  }
+  if (turnStart) S.running = true
+  const T = S.timing
+  T.other = Math.max(0, T.active - (T.wait + T.thinking + T.answer + T.toolArgs + T.toolExec))
+  if (S.ctxEvents.length > 400) S.ctxEvents = S.ctxEvents.slice(-400)
+  return S
+}
+
+/** The fold without per-file and per-event detail, as the insights and fleet pages need it. */
+function foldBrief(S) {
+  const { ctxEvents, files, ...rest } = S
+  return rest
 }

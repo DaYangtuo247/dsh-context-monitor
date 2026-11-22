@@ -80,9 +80,12 @@ const ctx = {
 mod.factory(() => ReactStub, kit).apply(ctx)
 
 const expectedSlots = [
-  'locale context-lens 671',
+  'locale context-lens 845',
   'slot conversation.composer.dock context-lens 1000',
   'slot conversation.view context-lens 25',
+  'slot conversation.view context-fleet 26',
+  'slot sidebar.panellist context-lens-insights 21',
+  'slot main undefined undefined',
 ]
 for (const want of expectedSlots) if (!registered.includes(want)) failures.push(`missing registration: ${want}`)
 
