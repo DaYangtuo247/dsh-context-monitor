@@ -1,20 +1,22 @@
 /*!
  * dsh-context-monitor — browser half, part 1.
  *
- * 1. Compact view: a usage ring in the composer dock (`conversation.composer.dock`, in place of the
- *    built-in meter) that opens a compact breakdown popover.
- * 2. Detailed view: a tab in the conversation's top View row ("上下文透视") with the full breakdown:
- *    categories, calibration, compaction policy, every surface node with its content, tool
- *    definitions and usage, system prompt sections, memory and skills; the overview folds in the
- *    context growth chart.
+ * Detailed view: a tab in the conversation's top View row ("上下文透视") with the full breakdown:
+ * categories, calibration, compaction policy, every surface node with its content, tool definitions
+ * and usage, system prompt sections, memory and skills; the overview folds in the context growth
+ * chart. Plus the 上下文洞察 sidebar page over every session.
  *
- * Everything below runs inside the part factory: `kit` gives React, h and the body portal, and the
+ * The usage ring in the composer dock and its compact popover belong to dsh-composer-display (one
+ * plugin per screen area); its "查看上下文透视 →" link opens this tab by clicking it, the same way a
+ * user would, so the tab's label (`tab.title`) is what the two share.
+ *
+ * Everything below runs inside the part factory: `kit` gives React and h, and the
  * dictionaries/CSS/formatting live in src/lib so the parts stay about behaviour.
  */
 part({
   id: 'dsh-context-monitor',
   factory(require, kit) {
-    const { React, h, portal: toBody } = kit
+    const { React, h } = kit
     const {
       useState, useEffect, useRef, useMemo, useCallback, useSyncExternalStore, useLayoutEffect,
     } = React
@@ -95,268 +97,7 @@ function UsageBar({ segments, win, buffer, height, anim }) {
     buffer > 0 ? h('span', { key: 'buffer', className: 'clx-hatch', title: `buffer: ${fmtInt(buffer)}`, style: { width: `${buffer / win * 100}%` } }) : null)
 }
 
-// ================================================================== compact view
-/** English names for tool groups (used for the deferred rows). */
-const GROUP_EN = {
-  messages: 'Messages',
-  systemTools: 'System tools',
-  system: 'System prompt',
-  skills: 'Skills',
-  mcpTools: 'MCP tools',
-  memory: 'Memory files',
-  buffer: 'Autocompact buffer',
-  free: 'Free space',
-}
-
-/** Chinese name plus the muted English term (one name when the UI is English). */
-function BiName({ zh, en: term }) {
-  return h('span', { className: 'clx-catname' },
-    h('span', { className: 'zh' }, zh),
-    term && term !== zh ? h('span', { className: 'en' }, term) : null)
-}
-
-/** A dot for a group: its categories' colours in proportion, like a tiny pie. */
-function groupDot(children) {
-  const total = children.reduce((a, c) => a + c.tokens, 0)
-  if (children.length < 2 || !total) return { background: children[0]?.color || 'var(--dsw-alias-border-l3)' }
-  let at = 0
-  const stops = children.map((c) => {
-    const from = at
-    at += c.tokens / total * 360
-    return `${c.color} ${from}deg ${at}deg`
-  })
-  return { background: `conic-gradient(${stops.join(',')})` }
-}
-
-function PopBody({ data, t }) {
-  const s = summarize(data)
-  const [hov, setHov] = useState(null)
-  const [open, setOpen] = useState(() => new Set())
-  const usedAnim = useCountUp(s.used, 700)
-  const toggle = (k) => setOpen((o) => { const n = new Set(o); if (n.has(k)) n.delete(k); else n.add(k); return n })
-  // level 1: the standard groups; level 2: the overview's categories (or a group's files)
-  const memoryFiles = data.memoryFiles || []
-  const groups = GROUPS.map((g) => {
-    const children = g.cats.map((k) => ({ key: k, color: CAT_COLOR[k], tokens: s.byCat[k]?.tokens || 0, count: s.byCat[k]?.count || 0 }))
-      .filter((c) => c.tokens > 0).sort((a, b) => b.tokens - a.tokens)
-    const tokens = children.reduce((a, c) => a + c.tokens, 0)
-    const files = g.key === 'memory' ? memoryFiles : []
-    return { key: g.key, tokens, children, files, cats: new Set(children.map((c) => c.key)), expandable: children.length > 1 || files.length > 0 }
-  }).filter((g) => g.tokens > 0).sort((a, b) => b.tokens - a.tokens)
-  const groupOf = {}
-  for (const g of groups) for (const c of g.children) groupOf[c.key] = g.key
-  const deferred = data.deferred || []
-  const defRows = ['mcpTools', 'systemTools'].map((k) => {
-    const list = deferred.filter((d) => (d.kind === 'mcp') === (k === 'mcpTools'))
-    return { key: `def-${k}`, cat: k, n: list.length, tokens: list.reduce((a, d) => a + (d.tokens || 0), 0) }
-  }).filter((r) => r.n)
-  const comp = s.comp
-  const m = data.measured || {}
-  const auto = comp && comp.auto && typeof comp.thresholdTokens === 'number'
-  const over = auto && comp.remainingTokens === 0
-  const caption = !comp ? t('pop.noCompaction') : !comp.auto ? t('pop.autoOff')
-    : fmt(t(comp.engine === 'billion-context' ? 'pop.autoAtBili' : 'pop.autoAt'), { t: fmtK(comp.thresholdTokens) })
-  const captionTip = [t(`pop.src.${m.usedSource || 'estimate'}`), m.rawTotalTokens > s.used * 1.05 ? fmt(t('pop.raw'), { t: fmtK(m.rawTotalTokens) }) : null].filter(Boolean).join(' · ')
-  const nameOf = (k) => t(k === 'buffer' || k === 'free' ? `g.${k}` : `c.${k}`)
-  const tip = (k, tokens) => [`${nameOf(k)} · ${fmtInt(Math.round(tokens))}`, fmt(t('ov.bar.ofWin'), { p: pct(tokens, s.win) })].join(' · ')
-  const enOf = (key, fallback) => (t(key) !== en[key] ? fallback : null)
-  // a hovered group lights all of its segments; a hovered category lights its own and its group row
-  const isOn = (k) => hov === k || (hov && groups.some((g) => g.key === hov && g.cats.has(k)))
-  const hover = (k) => ({ onMouseEnter: () => setHov(k), onMouseLeave: () => setHov(null) })
-  const seg = (k, tokens, extra = undefined) => ({ 'data-k': k, title: tip(k, tokens), className: [extra, isOn(k) ? 'on' : ''].filter(Boolean).join(' ') || undefined, ...hover(k) })
-  const keyToggle = (k) => (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(k) } }
-  let i = 0
-  const row = ({ k, lead, dotStyle, dotCls = 'clx-dot', name, tokens, share, color, title, sub, on, onClick, expanded }: any) => h('div', {
-    key: k, title,
-    className: ['clx-prow', sub ? 'sub' : '', on ? 'on' : '', onClick ? 'tog' : ''].filter(Boolean).join(' '),
-    style: { '--i': sub ? 0 : i++, '--cat': color || 'var(--dsw-alias-border-l3)' },
-    ...(onClick ? { role: 'button', tabIndex: 0, 'aria-expanded': expanded, onClick, onKeyDown: keyToggle(k) } : null),
-    ...hover(k),
-  },
-    sub ? null : h('span', { className: dotCls, style: dotStyle }),
-    h('span', { className: 'clx-pop-name' }, sub ? h('span', { className: dotCls, style: dotStyle }) : null, name, lead ? h('span', { className: 'lead' }, lead) : null),
-    h('span', { className: 'clx-num' }, fmtK(tokens)),
-    h('span', { className: 'clx-num clx-muted' }, share))
-  const lines = []
-  for (const g of groups) {
-    const isOpen = open.has(g.key)
-    const single = g.children.length === 1 ? g.children[0] : null
-    lines.push(row({
-      k: g.key,
-      lead: g.expandable ? h(Chevron, { open: isOpen, size: 10 }) : null,
-      dotStyle: groupDot(g.children),
-      name: h(BiName, { zh: t(`g.${g.key}`), en: enOf(`g.${g.key}`, GROUP_EN[g.key]) }),
-      tokens: g.tokens, share: pct(g.tokens, s.win),
-      color: single ? single.color : (GROUPS.find((x) => x.key === g.key) || {}).color,
-      title: single && single.count ? fmt(t('ov.bar.items'), { n: single.count }) : undefined,
-      on: hov === g.key || (hov && groupOf[hov] === g.key),
-      onClick: g.expandable ? () => toggle(g.key) : null, expanded: isOpen,
-    }))
-    if (!isOpen) continue
-    const kids = g.files.length
-      ? g.files.map((f) => row({ k: `file:${f.path}`, sub: true, dotStyle: { background: CAT_COLOR.memory }, color: CAT_COLOR.memory,
-        name: h('code', { className: 'clx-pfile' }, f.path), tokens: f.tokens, share: pct(f.tokens, s.win), title: f.loads > 1 ? `${f.path} ×${f.loads}` : f.path,
-        on: hov === g.key }))
-      : g.children.map((c) => row({ k: c.key, sub: true, dotStyle: { background: c.color }, color: c.color,
-        name: h(CatName, { t, k: c.key }), tokens: c.tokens, share: pct(c.tokens, s.win),
-        title: c.count ? fmt(t('ov.bar.items'), { n: c.count }) : undefined, on: isOn(c.key) }))
-    lines.push(h('div', { key: `${g.key}-kids`, className: 'clx-pkids' }, kids))
-  }
-  return h(React.Fragment, null,
-    h('div', { className: 'clx-pop-usage' },
-      h('span', { className: 'clx-big' }, pct(usedAnim, s.win, 0)),
-      h('span', { className: 'clx-sub' }, ` ${t('pop.used')} `),
-      h('span', { className: 'clx-sub', style: { fontVariantNumeric: 'tabular-nums' } }, `${fmtK(usedAnim)} / ${fmtK(s.win)}`),
-      auto ? h('span', { className: `clx-pop-chip${over ? ' warn' : ''}`, title: fmt(t('pop.until'), { t: fmtK(comp.remainingTokens) }) },
-        over ? t('pop.overShort') : fmt(t('pop.untilShort'), { t: fmtK(comp.remainingTokens) })) : null),
-    s.win ? h('div', { className: 'clx-bar anim clx-ibar clx-pbar', 'data-active': hov ? '' : undefined, 'aria-hidden': true },
-      groups.flatMap((g) => g.children).map((c) => h('span', { key: c.key, ...seg(c.key, c.tokens), style: { width: `${c.tokens / s.win * 100}%`, background: c.color } })),
-      h('span', { key: 'free', ...seg('free', s.free, 'free'), style: { flex: '1 1 auto' } }),
-      s.buffer > 0 ? h('span', { key: 'buffer', ...seg('buffer', s.buffer, 'clx-hatch'), style: { width: `${s.buffer / s.win * 100}%` } }) : null) : null,
-    h('div', { className: 'clx-pop-caption', title: captionTip }, caption, ' · ', t(`pop.srcShort.${m.usedSource || 'estimate'}`)),
-    h('div', { className: 'clx-prows', 'data-active': hov ? '' : undefined },
-      lines,
-      h('div', { key: 'sep', className: 'clx-sep', style: { '--i': i++ } }),
-      s.buffer > 0 ? row({ k: 'buffer', dotCls: 'clx-dot clx-hatch', name: h(CatName, { t, k: 'buffer' }), tokens: s.buffer, share: pct(s.buffer, s.win), on: hov === 'buffer' }) : null,
-      row({ k: 'free', dotCls: 'clx-dot free', name: h(CatName, { t, k: 'free' }), tokens: s.free, share: pct(s.free, s.win), on: hov === 'free' }),
-      defRows.map((r) => row({ k: r.key, dotCls: 'clx-dot hollow', dotStyle: { borderColor: CAT_COLOR[r.cat] }, color: CAT_COLOR[r.cat],
-        name: h(BiName, { zh: fmt(t('pop.deferredName'), { name: t(`g.${r.cat}`) }), en: enOf(`g.${r.cat}`, 'deferred') }),
-        tokens: r.tokens, share: '—', title: fmt(t('pop.deferredTip'), { n: r.n }), on: hov === r.key }))))
-}
-
-function CompactPopover({ data, error, loading, reload, t, onOpen, style, popRef }) {
-  let body
-  if (!data) {
-    body = error
-      ? h('div', null, h('div', { className: 'clx-err' }, fmt(t('failed'), { msg: error })), h('button', { className: 'clx-link', onClick: reload }, t('retry')))
-      : h('div', { className: 'clx-muted' }, t('loading'))
-  } else if (!data.contextWindow && !data.measured?.totalTokens) {
-    body = h('div', { className: 'clx-muted' }, t('pop.empty'))
-  } else {
-    body = h(PopBody, { data, t })
-  }
-  return h('div', { ref: popRef, className: 'clx-pop notranslate', translate: 'no', style, role: 'dialog', 'aria-label': t('pop.title') },
-    h('div', { className: 'clx-pop-head' },
-      h('span', { className: 'clx-pop-title' }, t('pop.title'),
-        t('pop.title') !== en['pop.title'] ? h('span', { className: 'clx-pop-title-en' }, en['pop.title']) : null,
-        loading ? h('span', { className: 'clx-muted clx-spin' }, ' ·') : null),
-      data ? h('button', { className: 'clx-link clx-pop-open', onClick: onOpen, title: [data.model, data.contextWindow ? fmtK(data.contextWindow) : null].filter(Boolean).join(' · ') }, `${t('pop.open')} →`) : null),
-    body)
-}
-
-function CompactButton(props) {
-  const { ctx, t } = props
-  useLocaleTick(ctx)
-  const sessionId = typeof props.sessionId === 'string' ? props.sessionId : ''
-  const pressure = useSafeProjection(props, 'contextPressure')
-  const [open, setOpen] = useState(false)
-  const [pos, setPos] = useState(null)
-  const btnRef = useRef(null)
-  const popRef = useRef(null)
-  const liveKey = pressure ? `${pressure.pressureTokens}:${pressure.projectedTokens}:${pressure.contextWindow}` : ''
-  const { data, error, loading, reload } = useBreakdown(sessionId, liveKey, open && !!sessionId, open && !pressure ? 5000 : 0)
-
-  const used = pressure?.pressureTokens ?? pressure?.projectedTokens ?? data?.measured?.totalTokens
-  const win = pressure?.contextWindow ?? data?.contextWindow
-  const ratio = used !== undefined && win ? used / win : 0
-  const threshold = data?.compaction?.thresholdTokens
-  const warn = threshold && used ? (used >= threshold ? 2 : used >= threshold * 0.85 ? 1 : 0) : (ratio > 0.9 ? 2 : ratio > 0.75 ? 1 : 0)
-
-  const place = useCallback(() => {
-    const el = btnRef.current
-    if (!el) return
-    const r = el.getBoundingClientRect()
-    const width = Math.min(368, window.innerWidth - 24)
-    const left = Math.max(12, Math.min(r.right - width, window.innerWidth - width - 12))
-    setPos({ left, bottom: Math.max(12, window.innerHeight - r.top + 8), width })
-  }, [])
-
-  useLayoutEffect(() => {
-    if (!open) return undefined
-    place()
-    const onDown = (e) => {
-      if (popRef.current?.contains(e.target) || btnRef.current?.contains(e.target)) return
-      setOpen(false)
-    }
-    const onKey = (e) => { if (e.key === 'Escape') setOpen(false) }
-    window.addEventListener('resize', place)
-    document.addEventListener('mousedown', onDown, true)
-    document.addEventListener('keydown', onKey)
-    return () => {
-      window.removeEventListener('resize', place)
-      document.removeEventListener('mousedown', onDown, true)
-      document.removeEventListener('keydown', onKey)
-    }
-  }, [open, place])
-
-  // The composer has no View-switching hook, so select our tab in the
-  // header's own tab row (the same click a user would make).
-  const openLens = () => {
-    setOpen(false)
-    try {
-      const label = t('tab.title')
-      // nearest enclosing Conversation's tab row (split views have several)
-      let node = btnRef.current
-      let row = null
-      while (node && !row) {
-        row = node.querySelector?.('[data-conversation-tabs]') ?? null
-        node = node.parentElement
-      }
-      const tabs = row ? [...row.querySelectorAll('[role="tab"]')] : []
-      const tab = tabs.find((el) => el.textContent.trim() === label)
-      if (tab) tab.click()
-    } catch {}
-  }
-
-  if (!sessionId) return null
-  const label = win ? `${Math.round(ratio * 100)}%` : ''
-  return h(React.Fragment, null,
-    h(Style),
-    h('button', {
-      ref: btnRef,
-      type: 'button',
-      className: 'clx-btn dock clx-dock-ring',
-      'aria-expanded': open,
-      'aria-haspopup': 'dialog',
-      title: win ? fmt(t('button.title'), { used: fmtK(used), window: fmtK(win) }) : t('button.unknown'),
-      onClick: () => setOpen((v) => !v),
-    }, h(Ring, { ratio, warn, size: 14, stroke: 2 }), label ? h('span', null, label) : null),
-    open && pos ? toBody(h(CompactPopover, {
-      data, error, loading, reload, t, onOpen: openLens, popRef,
-      style: { left: pos.left, bottom: pos.bottom, width: pos.width },
-    })) : null)
-}
-
 // ================================================================== detailed view
-/** English term for a category; the Chinese UI shows it next to the Chinese name. */
-const CAT_EN = {
-  system: 'System prompt',
-  systemTools: 'System tools',
-  mcpTools: 'MCP tools',
-  skills: 'Skills',
-  memory: 'Memory files',
-  injected: 'Injected context',
-  summary: 'Compaction summary',
-  user: 'User messages',
-  assistantText: 'Assistant text',
-  reasoning: 'Reasoning',
-  toolCalls: 'Tool calls',
-  toolResults: 'Tool results',
-  other: 'Other',
-  buffer: 'Autocompact buffer',
-  free: 'Free space',
-}
-
-/** Category name; outside the English UI the English term follows in muted type. */
-function CatName({ t, k }) {
-  const key = k === 'buffer' || k === 'free' ? `g.${k}` : `c.${k}`
-  const label = t(key)
-  const term = label !== en[key] ? CAT_EN[k] : null
-  return h('span', { className: 'clx-catname' },
-    h('span', { className: 'zh' }, label),
-    term ? h('span', { className: 'en' }, term) : null)
-}
-
 const reducedMotion = () => {
   try { return window.matchMedia('(prefers-reduced-motion: reduce)').matches } catch { return false }
 }
@@ -4227,18 +3968,6 @@ return {
   apply(ctx) {
     ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'context-lens: dictionaries')
     const t = ctx.locale.bind(NS)
-
-    function Button(props) {
-      return h(CompactButton, { ...props, ctx, t })
-    }
-    // The ring takes the place of the composer dock's built-in context meter
-    // (that meter is not a slot; CSS hides it only while this ring is mounted).
-    ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
-      name: 'conversation.composer.dock',
-      id: 'context-lens',
-      order: 1000,
-      label: () => t('button.unknown'),
-    }, Button))
 
     // Detailed view: one more tab in the Conversation's top View row
     // (对话 / 轨迹 / ...), bound to that Conversation's session.

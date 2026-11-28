@@ -2,9 +2,9 @@
 
 Renamed from dsh-context-lens on 2026-11-11 and from dsh-claude-context on 2026-11-16 (its API routes, tab kind and saved state keep the context-lens names, so open tabs and preferences carry over).
 
-Part of a set of independent DeepSeek Harness UI bundles: [dsh-composer-display](https://github.com/DaYangtuo247/dsh-composer-display) (the input box and what sits on it), [dsh-conversation-enhancer](https://github.com/DaYangtuo247/dsh-conversation-enhancer) (the conversation view), [dsh-whale-theme](https://github.com/DaYangtuo247/dsh-whale-theme) (background, glass, fonts and its own Settings › 主题 page) and [dsh-context-monitor](https://github.com/DaYangtuo247/dsh-context-monitor) (context usage in the composer and in a 上下文透视 tab). Each one works on its own; they share one build script, vendored here as `scripts/`.
+Part of a set of independent DeepSeek Harness UI bundles: [dsh-composer-display](https://github.com/DaYangtuo247/dsh-composer-display) (the input box and what sits on it), [dsh-conversation-enhancer](https://github.com/DaYangtuo247/dsh-conversation-enhancer) (the conversation view), [dsh-whale-theme](https://github.com/DaYangtuo247/dsh-whale-theme) (background, glass, fonts and its own Settings › 主题 page) and [dsh-context-monitor](https://github.com/DaYangtuo247/dsh-context-monitor) (context usage in a 上下文透视 tab). Each one works on its own; they share one build script, vendored here as `scripts/`.
 
-A DeepSeek Harness bundle that shows what is in a session's context, in two levels.
+A DeepSeek Harness bundle that shows what is in a session's context: a 上下文透视 tab in each conversation and a 上下文洞察 page over every session.
 
 ## Install
 
@@ -15,9 +15,9 @@ A DeepSeek Harness bundle that shows what is in a session's context, in two leve
 
 Built and tested against DeepSeek Harness `0.2.2-rc.3` (DSH NEXT 2.0.23).
 
-## Compact view
+## Compact view (moved)
 
-A usage ring in the composer's bottom status row (`conversation.composer.dock`), taking the place of dsh's built-in context-meter percentage (that meter is not a slot, so CSS hides it only while this ring is mounted; disable the plugin and the built-in one comes back). Click it for a compact popover: a header with 查看上下文透视 → (the model and window are in its tooltip); `% used  used / window` with a chip for what is left before compaction; a stacked bar in the same categories and colours as 概览; a one-line caption with the compaction threshold and where the number comes from (the pre-compression size is in its tooltip); then rows on two levels, each named in Chinese with its English term. The top level is these groups (消息 Messages, 系统工具 System tools, MCP 工具 MCP tools, 系统提示 System prompt, 技能 Skills, 记忆文件 Memory files), biggest first. A group with more than one part has a small chevron after its name (no empty arrow column, so every row's dot lines up): 消息 opens into 概览's categories (工具结果, 思考过程, 工具调用, …) and 记忆文件 into the AGENTS.md / CLAUDE.md files in context. After those come the autocompact buffer, free space, and deferred MCP / system tools with the size they would add if loaded (shown as `—` % because they are not in context). Tool and skill lists are left to the full view, to keep the popover short. Hovering a row or a bar segment highlights both (a group lights all its segments; the rest dims), and every non-empty part keeps at least a visible sliver of the bar. It pops in, the usage counts up, the bar sweeps open and the rows fade in one after another (off under `prefers-reduced-motion`).
+The usage ring in the composer's bottom status row and the compact popover it opens now belong to [dsh-composer-display](https://github.com/DaYangtuo247/dsh-composer-display) (one bundle per screen area: the composer is that bundle's). It reads its numbers from its own host route, so it works without this bundle; its 查看上下文透视 → link opens this bundle's tab when it is enabled and is left out when it is not.
 
 ## 上下文透视 / Context Lens
 
@@ -74,7 +74,7 @@ A session must be loaded on the Host. Opening it in the web UI is enough.
 ## Files
 
 - `index.js` — Host half: classification, calibration, compaction policy, flow, sources, routes. Uses the optional `skills` and `agents` services when present.
-- `client.js` — Built by `build.mjs` from `src/` (edit the sources, not this file). Browser half: composer dock ring + popover (`conversation.composer.dock`), top View tab (`conversation.view`). File rows in 记忆文件 open through the right Sidebar's `ctx.sidebarRight` (`dsh-resource://file/session/…` addresses), so the built-in document preview does the reading and rendering. No third-party libraries (Markdown / JSON / code rendering reuses `@deepseek-ai/dsh-client-ui-primitives`, with a plain fallback); theme colours come from `--dsw-alias-*` tokens, and literal colours are used only for the categorical data palette.
+- `client.js` — Built by `build.mjs` from `src/` (edit the sources, not this file). Browser half: top View tab (`conversation.view`) and the 上下文洞察 sidebar page. File rows in 记忆文件 open through the right Sidebar's `ctx.sidebarRight` (`dsh-resource://file/session/…` addresses), so the built-in document preview does the reading and rendering. No third-party libraries (Markdown / JSON / code rendering reuses `@deepseek-ai/dsh-client-ui-primitives`, with a plain fallback); theme colours come from `--dsw-alias-*` tokens, and literal colours are used only for the categorical data palette.
 - `cordis.patch.yml` — inserts the `context-lens` row.
 
 ## Develop
@@ -90,7 +90,7 @@ pnpm check              # build + corner-shape gate + .verify/smoke.mjs
 
 - `src/lib/` holds the dictionaries (`i18n.ts`) and the category palette and formatters (`data.ts`) — no `part()` call in there.
 - `src/styles/00-text.scss` is the whole stylesheet; the shared build compiles it to `CSS_TEXT` in `.build/styles/`, and `src/lib/styles.d.ts` declares that global for `tsc`.
-- `src/parts/01-context-lens.ts` holds every component plus the two slot registrations (the composer dock ring and the 上下文透视 tab).
+- `src/parts/01-context-lens.ts` holds every component plus the slot registrations (the 上下文透视 tab and the 上下文洞察 page).
 - TypeScript runs in **script mode** — no `import`/`export` anywhere: build.mjs concatenates `src/lib/*.ts` then `src/parts/*.ts` into one IIFE, so all files share one global scope and `src/types.d.ts` describes what is already in scope (`part`, the `kit` surface, `Kit` / `PartContext` / `PartModule`).
 
 `.verify/smoke.mjs` is this bundle's gate: it loads `client.js` the way the harness does (stub React, stub page), then checks the module id, the locale namespace and its 444 keys, both slot registrations with their ids and orders, and compares the compiled stylesheet byte for byte with `.baseline/css.txt`. `.baseline/client.js` is the pre-migration bundle, kept for reference.

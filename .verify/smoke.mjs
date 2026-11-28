@@ -80,14 +80,15 @@ const ctx = {
 mod.factory(() => ReactStub, kit).apply(ctx)
 
 const expectedSlots = [
-  'locale context-lens 845',
-  'slot conversation.composer.dock context-lens 1000',
+  'locale context-lens 827',
   'slot conversation.view context-lens 25',
   'slot conversation.view context-fleet 26',
   'slot sidebar.panellist context-lens-insights 21',
   'slot main undefined undefined',
 ]
 for (const want of expectedSlots) if (!registered.includes(want)) failures.push(`missing registration: ${want}`)
+// the composer's context ring and its popover belong to dsh-composer-display
+for (const got of registered) if (got.startsWith('slot conversation.composer.')) failures.push(`unexpected composer registration: ${got}`)
 
 const css = cssOf(readFileSync(join(root, 'client.js'), 'utf8'), 'const CSS_TEXT = ')
 const baseline = readFileSync(join(root, '.baseline', 'css.txt'), 'utf8')
