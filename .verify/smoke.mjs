@@ -80,9 +80,8 @@ const ctx = {
 mod.factory(() => ReactStub, kit).apply(ctx)
 
 const expectedSlots = [
-  'locale context-lens 827',
+  'locale context-lens 891',
   'slot conversation.view context-lens 25',
-  'slot conversation.view context-fleet 26',
   'slot sidebar.panellist context-lens-insights 21',
   'slot main undefined undefined',
 ]

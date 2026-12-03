@@ -129,7 +129,7 @@ function useCountUp(target, ms = 900) {
  * item to preview it, click to pin it; the rest dims and the matching 分类明细
  * row is tinted (numbers are in the tooltip).
  */
-function HeroBar({ cats, s, t, active, pick, onHover, onPick }) {
+function HeroBar({ cats, s, t, active, pick, onHover, onPick, values = false, legend = true, mark = null }) {
   if (!s.win) return null
   const parts = cats.filter((c) => c.tokens > 0)
   const info: any = {}
@@ -157,13 +157,14 @@ function HeroBar({ cats, s, t, active, pick, onHover, onPick }) {
     onMouseEnter: () => onHover(k), onMouseLeave: () => onHover(null),
     onFocus: () => onHover(k), onBlur: () => onHover(null),
     onClick: () => onPick(k),
-  }, dot, label)
+  }, dot, values ? h('span', { className: 'nm' }, label) : label, values ? h('b', null, fmtK(info[k].tokens)) : null)
   return h(React.Fragment, null,
     h('div', { className: 'clx-bar anim clx-ibar', 'data-active': active ? '' : undefined, 'aria-hidden': true },
       parts.map((c) => h('span', { key: c.key, ...seg(c.key), style: { width: `${c.tokens / s.win * 100}%`, background: c.color } })),
       h('span', { key: 'free', ...seg('free', 'free'), style: { flex: '1 1 auto' } }),
-      s.buffer > 0 ? h('span', { key: 'buffer', ...seg('buffer', 'clx-hatch'), style: { width: `${s.buffer / s.win * 100}%` } }) : null),
-    h('div', { className: 'clx-legend clx-ilegend', 'data-active': active ? '' : undefined },
+      s.buffer > 0 ? h('span', { key: 'buffer', ...seg('buffer', 'clx-hatch'), style: { width: `${s.buffer / s.win * 100}%` } }) : null,
+      mark ? h('i', { key: 'mark', className: 'clx-thtick', style: { left: `${Math.min(100, mark.v / s.win * 100)}%` }, title: mark.title }) : null),
+    !legend ? null : h('div', { className: `clx-legend clx-ilegend${values ? ' vals' : ''}`, 'data-active': active ? '' : undefined },
       [...parts].sort((a, b) => b.tokens - a.tokens).map((c) => legendItem(c.key, h('i', { className: 'clx-dot', style: { background: c.color } }), c.label)),
       s.buffer > 0 ? legendItem('buffer', h('i', { className: 'clx-dot clx-hatch' }), t('g.buffer')) : null,
       legendItem('free', h('i', { className: 'clx-dot free' }), t('g.free'))))
@@ -212,7 +213,7 @@ function LiveLine({ flow, t }) {
 
 function Stat({ k, v, sub = undefined, tone = '' }) {
   return h('div', { className: `clx-stat${tone ? ` ${tone}` : ''}` },
-    h('div', { className: 'k' }, k),
+    h('div', { className: 'k', title: typeof k === 'string' ? k : undefined }, k),
     h('div', { className: 'v' }, v, sub ? h('small', null, sub) : null))
 }
 
@@ -259,13 +260,22 @@ function stepNode(bd, st) {
 
 function StepTrend({ data, flow, t, onJump, series, pickIdx, onSel, onMore = null }) {
   const [hover, setHover] = useState(null)
+  const [width, setWidth] = useState(0)
   const scroller = useRef(null)
   const s = summarize(data)
   const comp = s.comp
   useLayoutEffect(() => {
     const el = scroller.current
     if (el) el.scrollLeft = el.scrollWidth
-  }, [series.length])
+  }, [series.length, width])
+  useLayoutEffect(() => {
+    const el = scroller.current
+    if (!el || typeof ResizeObserver === 'undefined') return undefined
+    const ro = new ResizeObserver(() => setWidth(el.clientWidth))
+    ro.observe(el)
+    setWidth(el.clientWidth)
+    return () => ro.disconnect()
+  }, [series.length > 0])
   if (!series.length) return h(Trend, { data, t, onJump })
   const peak = Math.max(1, ...series.map((x) => x.comp.total))
   const yMax = Math.max(peak * 1.08, comp?.thresholdTokens && comp.thresholdTokens < peak * 1.6 ? comp.thresholdTokens * 1.04 : 0)
@@ -276,6 +286,72 @@ function StepTrend({ data, flow, t, onJump, series, pickIdx, onSel, onMore = nul
   const delta = prev ? cur.comp.total - prev.comp.total : cur.comp.total
   const thY = comp?.thresholdTokens && comp.thresholdTokens <= yMax ? comp.thresholdTokens / yMax * 100 : null
   const segs = SERIES_CATS.map((k, gi) => ({ key: k, label: t(`c.${k}`), color: CAT_COLOR[k], tokens: cur.groups[gi], d: prev ? cur.groups[gi] - prev.groups[gi] : cur.groups[gi] }))
+  // fit the width: a turn with more steps than fit keeps its first and last few, the middle becomes a dashed jump
+  const runs = []
+  for (const x of series) {
+    const r = runs[runs.length - 1]
+    if (r && r.turn === x.st.turn) r.items.push(x)
+    else runs.push({ turn: x.st.turn, items: [x] })
+  }
+  // a bar is one slot (6px, or 3px when dense), a jump two, each turn a gap; dense only when nothing else fits
+  const BRK = 2
+  const fitKeep = (slot, gap) => {
+    const slots = width ? Math.floor((width - runs.length * gap) / slot) : Infinity
+    if (series.length <= slots) return Infinity
+    for (let k = Math.max(...runs.map((r) => r.items.length)); k >= 2; k--) {
+      const need = runs.reduce((a, r) => a + Math.min(r.items.length, k) + (r.items.length > k ? BRK : 0), 0)
+      if (need <= slots) return k
+    }
+    return null
+  }
+  let dense = false
+  let keep = fitKeep(6, 6)
+  if (keep === null) { dense = true; keep = fitKeep(3, 3) ?? 2 }
+  const SLOT = dense ? 3 : 6
+  // a turn's label only where it does not run into the last one shown
+  const labelled = new Set()
+  {
+    let px = 0
+    let last = -Infinity
+    for (const r of runs) {
+      px += dense ? 3 : 6
+      if (px - last >= 26) { labelled.add(r.turn); last = px }
+      px += (Math.min(r.items.length, keep) + (r.items.length > keep ? BRK : 0)) * SLOT
+    }
+  }
+  const barEl = (x) => {
+    const newTurn = x.i === 0 || series[x.i - 1].st.turn !== x.st.turn
+    const on = x.i === pickIdx
+    return h('button', {
+      key: x.st.startSeq, type: 'button',
+      className: `clx-stbar${on ? ' on' : ''}${newTurn ? ' turn' : ''}${x.st.errors ? ' err' : ''}`,
+      title: `${fmt(t('flow.where'), { t: x.st.turn, s: x.st.step })} · ${fmtK(x.comp.total)}`,
+      onMouseEnter: () => setHover(x.i),
+      onClick: () => onSel(x.i),
+    },
+      h('span', { className: 'col', style: { height: `${Math.max(2, x.comp.total / yMax * 100)}%` } },
+        SERIES_CATS.map((k, gi) => (x.groups[gi] > 0 ? h('i', { key: k, style: { flexGrow: x.groups[gi], background: CAT_COLOR[k] } }) : null))),
+      newTurn && labelled.has(x.st.turn) ? h('span', { className: 'lbl' }, `T${x.st.turn}`) : null)
+  }
+  const bars = runs.flatMap((r) => {
+    const n = r.items.length
+    if (n <= keep) return r.items.map(barEl)
+    const head = Math.ceil(keep / 2)
+    const hid = r.items.slice(head, n - (keep - head))
+    const mid = hid[Math.floor(hid.length / 2)]
+    const lo = Math.min(...hid.map((x) => x.comp.total))
+    const hi = Math.max(...hid.map((x) => x.comp.total))
+    const on = hid.some((x) => x.i === pickIdx)
+    return [
+      ...r.items.slice(0, head).map(barEl),
+      h('button', {
+        key: `brk${r.turn}`, type: 'button', className: `clx-stbrk${on ? ' on' : ''}`, style: { '--h': `${Math.max(4, hi / yMax * 100)}%` },
+        title: `${fmt(t('st.folded'), { t: r.turn, a: hid[0].st.step, b: hid[hid.length - 1].st.step, n: hid.length })} · ${fmtK(lo)}–${fmtK(hi)}`,
+        onMouseEnter: () => setHover(mid.i), onClick: () => onSel(mid.i),
+      }, h('i', { style: { height: 'var(--h)' } }), h('span', null, `+${hid.length}`)),
+      ...r.items.slice(n - (keep - head)).map(barEl),
+    ]
+  })
   return h('div', { className: 'clx-card clx-steptrend' },
     h('div', { className: 'clx-card-head' },
       h(CardTitle, { icon: 'trend', text: t('st.title') }),
@@ -283,21 +359,7 @@ function StepTrend({ data, flow, t, onJump, series, pickIdx, onSel, onMore = nul
       onMore ? h('button', { className: 'clx-more', onClick: onMore }, `${t('pg.more')} ›`) : null),
     h('div', { className: 'clx-stbars-wrap' },
       thY !== null ? h('div', { className: 'clx-stbars-th', style: { bottom: `${thY}%` } }, h('span', null, `${t('trend.threshold')} ${fmtK(comp.thresholdTokens)}`)) : null,
-      h('div', { className: 'clx-stbars', ref: scroller, onMouseLeave: () => setHover(null) },
-        series.map((x) => {
-          const newTurn = x.i === 0 || series[x.i - 1].st.turn !== x.st.turn
-          const on = x.i === pickIdx
-          return h('button', {
-            key: x.st.startSeq, type: 'button',
-            className: `clx-stbar${on ? ' on' : ''}${newTurn ? ' turn' : ''}${x.st.errors ? ' err' : ''}`,
-            title: `${fmt(t('flow.where'), { t: x.st.turn, s: x.st.step })} · ${fmtK(x.comp.total)}`,
-            onMouseEnter: () => setHover(x.i),
-            onClick: () => onSel(x.i),
-          },
-            h('span', { className: 'col', style: { height: `${Math.max(2, x.comp.total / yMax * 100)}%` } },
-              SERIES_CATS.map((k, gi) => (x.groups[gi] > 0 ? h('i', { key: k, style: { flexGrow: x.groups[gi], background: CAT_COLOR[k] } }) : null))),
-            newTurn ? h('span', { className: 'lbl' }, `T${x.st.turn}`) : null)
-        }))),
+      h('div', { className: `clx-stbars${dense ? ' dense' : ''}`, ref: scroller, onMouseLeave: () => setHover(null) }, bars)),
     h('div', { className: 'clx-stdetail' },
       h('div', { className: 'clx-stdetail-head' },
         h('b', null, fmt(t('flow.where'), { t: st.turn, s: st.step })),
@@ -703,12 +765,12 @@ function PromptView({ data, t, diff, series, onSel, sessionId, ctx, cwd, onJump,
       u.res.length ? h("span", { key: "r", className: err ? "clx-err" : undefined }, `${err ? " ⚠ " : " → "}${(u.res[0].preview || "").trim() || "—"}${u.res.length > 1 ? ` +${u.res.length - 1}` : ""}`) : null,
     ]
     const x = u.step
-    return h("div", { key: n.seq, id: `pv-${n.seq}`, className: `clx-pv-srow${isOpen ? " open" : ""}${fresh ? " fresh" : ""}${x && diff && x.i === diff.idx ? " sel" : ""}`, style: { "--cat": color } },
+    return h("div", { key: n.seq, id: `pv-${n.seq}`, className: `clx-pv-srow k-${n.category}${isOpen ? " open" : ""}${fresh ? " fresh" : ""}${x && diff && x.i === diff.idx ? " sel" : ""}`, style: { "--cat": color } },
       h("div", { className: "clx-pv-shead", role: "button", tabIndex: 0, "aria-expanded": isOpen, onClick: toggle,
         onKeyDown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle() } } },
         showStep && x ? stepBtn(x) : h("span", { className: "st" }),
         h("span", { className: "clx-mrow-kind", style: { "--cat": color } }, t(`k.${n.category}`)),
-        h("span", { className: "main" }, isOpen || roomy ? (names && n.category !== "reasoning" && n.category !== "assistantText" ? main : "") : main),
+        h("span", { className: "main" }, roomy && !isOpen ? (names && n.category !== "reasoning" && n.category !== "assistantText" ? main : "") : main),
         h("span", { className: "res" }, isOpen ? null : res),
         h("span", { className: "hov" },
           h("span", { className: "sq" }, `#${n.seq}`),
@@ -717,7 +779,7 @@ function PromptView({ data, t, diff, series, onSel, sessionId, ctx, cwd, onJump,
         h("span", { className: "tk", title: parts.map((m) => `${t(`k.${m.category}`)} #${m.seq} · ${fmtInt(Math.round(m.tokensCal))}`).join("\n") }, fmtK(tok)),
         h("span", { className: "rq", title: showStep && x ? stepTip(x) : undefined }, showStep && x ? fmtK(x.comp.total) : "")),
       roomy && !isOpen ? h("div", { className: "clx-pv-text", onClick: toggle }, [pre, ...u.res.map((m) => `→ ${(m.preview || "").trim()}`)].filter(Boolean).join("\n")) : null,
-      isOpen ? h("div", { className: "clx-pv-ubody" }, parts.map((m, i) => itemEl(m, i === 0))) : null)
+      isOpen ? h("div", { className: "clx-pv-ubody sbx" }, h(UnitStream, { u, on: true, sessionId, t, ctx, cwd, onAsk, errSeq, inRow: true })) : null)
   }
   const turnBody = (g, lead = null) => {
     const out = []
@@ -727,8 +789,7 @@ function PromptView({ data, t, diff, series, onSel, sessionId, ctx, cwd, onJump,
     const skip = Math.max(0, units.length - lim)
     if (skip > 0) {
       const hiddenSteps = new Set(units.slice(0, skip).map((v) => v.u.step?.i).filter((v) => v !== undefined)).size
-      out.push(h("button", { key: "earlier", className: "clx-chipbtn clx-pv-tmore", onClick: () => setTLimit({ ...tLimit, [g.key]: lim + 100 }) },
-        fmt(t("pv.earlierSteps"), { n: hiddenSteps || skip })))
+      out.push(h(AutoMore, { key: `earlier${lim}`, label: fmt(t("pv.earlierSteps"), { n: hiddenSteps || skip }), onMore: () => setTLimit((o) => ({ ...o, [g.key]: lim + 100 })) }))
     }
     const seen = new Set()
     let lastTurn = null
@@ -872,7 +933,7 @@ function PromptView({ data, t, diff, series, onSel, sessionId, ctx, cwd, onJump,
               nav),
             lead
               ? (openU === lead.seq
-                ? h("div", { className: "clx-pv-ubody lead" }, itemEl(lead, true))
+                ? h("div", { className: "clx-pv-ubody lead sbx", role: "button", tabIndex: 0, onClick: (e) => { if (!(e.target as any).closest?.("button, a, pre, .clx-md")) setOpenU(null) } }, h(UnitStream, { u: { main: lead, res: [] }, on: true, sessionId, t, ctx, cwd, onAsk, errSeq }))
                 : h("div", { id: `pv-${lead.seq}`, className: "clx-pv-umsg", role: "button", tabIndex: 0, onClick: () => setOpenU(lead.seq),
                   onKeyDown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setOpenU(lead.seq) } } },
                   h("span", { className: "tx" }, (lead.preview || "").trim() || "—"),
@@ -1412,70 +1473,217 @@ function PairedResult({ sessionId, seq, t }) {
   })))
 }
 
-/** One tool call as a row: what was asked, what came back, what both cost. */
-function InvocationRow({ x, t, max, open, onClick }) {
+// ================================================================== 完整提示词: one turn as a reading stream
+// each step loads its messages when it scrolls near; nothing waits on a click
+const nodeCache = new Map<string, Promise<any>>()
+function fetchNode(sessionId, seq) {
+  const k = `${sessionId}:${seq}`
+  let p = nodeCache.get(k)
+  if (!p) {
+    p = call('node', { sessionId, seq })
+    nodeCache.set(k, p)
+    p.catch(() => nodeCache.delete(k))
+    if (nodeCache.size > 600) nodeCache.delete(nodeCache.keys().next().value)
+  }
+  return p
+}
+
+function useNode(sessionId, seq, on = true) {
+  const [st, setSt] = useState<any>(null)
+  useEffect(() => {
+    if (!on || seq === undefined) return undefined
+    let dead = false
+    fetchNode(sessionId, seq).then((v) => { if (!dead) setSt({ v, seq }) }, (e) => { if (!dead) setSt({ error: String(e?.message || e), seq }) })
+    return () => { dead = true }
+  }, [sessionId, seq, on])
+  return st && st.seq === seq ? st : null
+}
+
+function Prose({ text, t }) {
+  return UI?.MarkdownText
+    ? h(RenderBoundary, { fallback: h(PlainText, { text }) }, h('div', { className: 'clx-md' }, h(UI.MarkdownText, { text: String(text || ''), labels: mdLabels(t) })))
+    : h(PlainText, { text })
+}
+
+/** A tool call's arguments: its description up top, every other argument below. */
+function callArgs(text) {
+  try {
+    const o = JSON.parse(text)
+    if (o && typeof o === 'object' && !Array.isArray(o)) {
+      const desc = typeof o.description === 'string' ? o.description : ''
+      const rest = Object.entries(o).filter(([k]) => !(k === 'description' && desc))
+      const val = (v) => (typeof v === 'string' ? v : JSON.stringify(v, null, 2))
+      return { desc, body: rest.length === 1 ? val(rest[0][1]) : rest.map(([k, v]) => `${k}: ${val(v)}`).join('\n') }
+    }
+  } catch { /* not JSON: show it as is */ }
+  return { desc: '', body: String(text || '') }
+}
+
+function SbHead({ kind, label, extra = null, seq, tok, onAsk, t }) {
+  return h('div', { className: `clx-sb-h ${kind}` },
+    h('i', { className: 'ic' }),
+    h('b', null, label),
+    extra,
+    h('span', { className: 'mt' },
+      seq !== undefined ? `#${seq}` : '', tok ? ` · ${fmtK(tok)} tok` : '',
+      onAsk && seq !== undefined ? h('button', { className: 'clx-pv-ask', title: t('az.askThis'), onClick: (e) => { e.stopPropagation(); onAsk(seq) } }, '✦') : null))
+}
+
+function ResultPart({ seq, sessionId, t, err, onAsk }) {
+  const st = useNode(sessionId, seq)
+  const text = st?.v ? st.v.parts.map((p) => p.text || `[${t(`part.${p.type}`) || p.type}]`).join('\n') : ''
+  const tok = st?.v ? st.v.parts.reduce((a, p) => a + (p.tokensEst || 0), 0) : 0
+  return h('div', { className: `clx-sb-res${err ? ' err' : ''}` },
+    h(SbHead, { kind: 'res', label: err ? t('pair.error') : t('pair.result'), seq, tok, onAsk, t }),
+    !st ? h('div', { className: 'clx-pair-note' }, t('loading'))
+      : st.error ? h('div', { className: 'clx-pair-note clx-err' }, fmt(t('failed'), { msg: st.error }))
+        : h('pre', { className: 'clx-sb-code' }, text || '—'))
+}
+
+/** A call and what came back for it, in one frame. */
+function ToolCard({ name, callText, callSeq, callTok, resSeqs, pending, sessionId, t, ctx, cwd, onAsk, errSeq }) {
+  const args = callText !== undefined ? callArgs(callText) : null
+  const file = callText !== undefined ? toolFilePath(name, callText, null, cwd) : null
+  return h('div', { className: 'clx-sb-tool' },
+    h('div', { className: 'clx-sb-h tool' },
+      h('i', { className: 'ic' }),
+      h('b', null, name || '?'),
+      args?.desc ? h('span', { className: 'ds', title: args.desc }, args.desc) : null,
+      h('span', { className: 'mt' },
+        file ? h(FilePreview, { ctx, sessionId, cwd, t, file }) : null,
+        callSeq !== undefined ? `#${callSeq}` : '', callTok ? ` · ${fmtK(callTok)} tok` : '',
+        onAsk && callSeq !== undefined ? h('button', { className: 'clx-pv-ask', title: t('az.askThis'), onClick: (e) => { e.stopPropagation(); onAsk(callSeq) } }, '✦') : null)),
+    args ? (args.body ? h('pre', { className: 'clx-sb-code' }, args.body) : null) : h('div', { className: 'clx-pair-note' }, t('pair.noCall')),
+    resSeqs.map((s) => h(ResultPart, { key: s, seq: s, sessionId, t, err: errSeq.has(s), onAsk })),
+    pending ? h('div', { className: 'clx-pair-note' }, t('pair.pending')) : null)
+}
+
+/** One message of the stream (with the results of its calls), loaded once its step is near. */
+function UnitStream({ u, on, sessionId, t, ctx, cwd, onAsk, errSeq, inRow = false }) {
+  const n = u.main
+  const st = useNode(sessionId, n.seq, on)
+  const cat = n.category
+  const color = CAT_COLOR[cat] || CAT_COLOR.other
+  if (!st) {
+    return h('div', { className: 'clx-sb-ghost', style: { minHeight: Math.round(Math.min(180, 24 + n.tokensCal / 12)) } },
+      h('span', { className: 'clx-mrow-kind', style: { '--cat': color } }, t(`k.${cat}`)), ' ', (n.preview || '').trim().slice(0, 160))
+  }
+  if (st.error) return h('div', { className: 'clx-pair-note clx-err' }, fmt(t('failed'), { msg: st.error }))
+  const v = st.v
+  const common = { sessionId, t, ctx, cwd, onAsk, errSeq }
+  // a result whose call sits outside this message
+  if (v.type === 'tool/result' || v.role === 'tool') {
+    return h(ToolCard, { ...common, name: v.call?.name || n.tool, callText: v.call?.text, callSeq: v.call?.seq, callTok: v.call?.tokensEst, resSeqs: [n.seq, ...u.res.map((m) => m.seq)] })
+  }
+  const paired = new Set(v.parts.map((p) => p.resultSeq).filter((x) => x !== undefined))
+  // under its row, a part needs no header when it is the row's only part; the row already shows #seq and tokens
+  const solo = inRow && v.parts.length === 1
+  const headOf = (props) => (solo ? null : h(SbHead, inRow ? { ...props, seq: undefined, tok: undefined, onAsk: undefined } : props))
+  const els = v.parts.map((p, i) => {
+    if (p.type === 'reasoning') {
+      return h('div', { key: i, className: 'clx-sb-think' },
+        headOf({ kind: 'think', label: t('k.reasoning'), seq: n.seq, tok: p.tokensEst, onAsk, t }),
+        p.text ? h('div', { className: 'tx' }, p.text) : h('div', { className: 'tx clx-muted' }, '—'))
+    }
+    if (p.type === 'tool-call') {
+      return h(ToolCard, { ...common, key: i, name: p.name, callText: p.text || '', callSeq: n.seq, callTok: p.tokensEst, resSeqs: p.resultSeq !== undefined ? [p.resultSeq] : [], pending: p.resultSeq === undefined })
+    }
+    const kind = cat === 'user' ? 'user' : cat === 'assistantText' ? 'reply' : 'aside'
+    return h('div', { key: i, className: `clx-sb-text ${kind}`, style: { '--cat': color } },
+      headOf({ kind, label: p.type === 'text' ? t(`k.${cat}`) : t(`part.${p.type}`) || p.type, seq: n.seq, tok: p.tokensEst, onAsk, t }),
+      // injected and system text is not markdown: a `$` in a shell line must not turn into maths
+      p.text ? (kind === 'aside' ? h(PlainText, { text: p.text }) : h(Prose, { text: p.text, t })) : null)
+  })
+  const extra = u.res.filter((m) => !paired.has(m.seq))
+  return h(React.Fragment, null, els,
+    extra.length ? h(ToolCard, { ...common, name: n.tool || extra[0].tool, resSeqs: extra.map((m) => m.seq) }) : null)
+}
+
+/** Loads more as soon as it scrolls into view, keeping the reader's place. */
+function AutoMore({ label, onMore }) {
+  const ref = useRef(null)
+  useEffect(() => {
+    const el = ref.current
+    if (!el || typeof IntersectionObserver === 'undefined') return undefined
+    const box = scrollBox(el)
+    const io = new IntersectionObserver((es) => {
+      if (!es.some((e) => e.isIntersecting)) return
+      io.disconnect()
+      const h0 = box ? box.scrollHeight : 0
+      onMore()
+      // rows land above the reader: hold the view where it was
+      if (box) requestAnimationFrame(() => { box.scrollTop += box.scrollHeight - h0 })
+    }, { root: box, rootMargin: '200px 0px' })
+    io.observe(el)
+    return () => io.disconnect()
+  }, [])
+  return h('div', { ref, className: 'clx-pv-automore clx-muted' }, label)
+}
+
+/** What a call was for: its description, else its command, else its raw arguments. */
+function callLabel(args) {
+  const str = (k) => {
+    const m = new RegExp(`"${k}"\\s*:\\s*"((?:[^"\\\\]|\\\\.)*)`).exec(String(args || ''))
+    if (!m) return null
+    try { return JSON.parse(`"${m[1].replace(/\\$/, '')}"`) } catch { return m[1] }
+  }
+  const desc = str('description')
+  if (desc) return { text: desc, desc: true }
+  const cmd = str('command') || str('path') || str('file_path') || str('pattern') || str('query')
+  return { text: (cmd || String(args || '')).replace(/\s+/g, ' ').trim(), desc: false }
+}
+
+/** One tool call on one line: what it was for, the first line of what came back, when, what it cost. */
+function InvocationRow({ x, t, open, onClick }) {
   const callTok = x.callTokens || 0
   const resTok = x.resultTokens || 0
+  const lab = callLabel(x.args)
+  const res = x.resultSeq !== undefined ? String(x.resultPreview || '—').split('\n').find((l) => l.trim()) || '—' : t('pair.pending')
   return h('div', {
-    className: `clx-node-row clx-inv-row${open ? ' open' : ''}`, onClick, role: 'button', tabIndex: 0, 'aria-expanded': !!open,
+    className: `clx-inv1${open ? ' open' : ''}`, onClick, role: 'button', tabIndex: 0, 'aria-expanded': !!open,
     onKeyDown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onClick?.() } },
-    title: `${t('pair.call')} ${fmtInt(callTok)} + ${t('pair.result')} ${fmtInt(resTok)} tok`,
+    title: [lab.text, `${t('pair.call')} ${fmtInt(callTok)} + ${t('pair.result')} ${fmtInt(resTok)} tok`, x.resultSeq !== undefined ? `#${x.callSeq} → #${x.resultSeq}` : null, x.time ? fmtTime(x.time) : null].filter(Boolean).join('\n'),
   },
-    h(Chevron, { open }),
-    h('span', { className: 'seq' }, x.callSeq !== undefined ? `#${x.callSeq}` : '—'),
-    h('div', { className: 'main' },
-      h('div', { className: 'line1' },
-        h('span', { className: 'clx-tag' }, h('i', { className: 'clx-dot', style: { background: CAT_COLOR.toolCalls } }), x.name),
-        x.resultSeq !== undefined ? h('span', null, `→ #${x.resultSeq}`) : null,
-        x.isError ? h('span', { className: 'clx-err' }, t('pair.error')) : null,
-        x.time ? h('span', { style: { marginLeft: 'auto' } }, fmtTime(x.time)) : null),
-      h('div', { className: 'prev' }, x.args || h('span', { className: 'clx-muted' }, '—')),
-      h('div', { className: `prev res${x.isError ? ' err' : ''}` }, h('i', { className: 'clx-dot', style: { background: CAT_COLOR.toolResults } }),
-        x.resultSeq !== undefined ? (x.resultPreview || '—') : t('pair.pending')),
-      h('div', { className: 'clx-minibar two' },
-        h('span', { style: { width: `${Math.max(callTok ? 1 : 0, callTok / max * 100)}%`, background: CAT_COLOR.toolCalls } }),
-        h('span', { style: { width: `${Math.max(resTok ? 1 : 0, resTok / max * 100)}%`, background: CAT_COLOR.toolResults } }))),
-    h('span', { className: 'tok' }, fmtK(callTok + resTok)))
+    h(Chevron, { open, size: 10 }),
+    h('span', { className: 'sq' }, x.callSeq !== undefined ? `#${x.callSeq}` : '—'),
+    h('span', { className: `d${lab.desc ? '' : ' raw'}` }, lab.text || '—'),
+    h('span', { className: `r${x.isError ? ' err' : ''}` }, x.isError ? `${t('pair.error')} · ${res}` : res),
+    h('span', { className: 'tm' }, x.time ? fmtTime(x.time) : ''),
+    h('span', { className: 'tk' }, fmtK(callTok + resTok)))
 }
 
-/** Both halves of one call, opened in place: the arguments, then the result. */
+/** Both halves of one call, opened in place: the same card the prompt page shows. */
 function InvocationDetail({ sessionId, x, t, ctx, cwd }) {
-  const [st, setSt] = useState<any>({ loading: true })
-  useEffect(() => {
-    let dead = false
-    if (x.callSeq === undefined) { setSt({ v: null }); return undefined }
-    call('node', { sessionId, seq: x.callSeq }).then((v) => { if (!dead) setSt({ v }) }, (e) => { if (!dead) setSt({ error: String(e?.message || e) }) })
-    return () => { dead = true }
-  }, [sessionId, x.callSeq])
-  if (st.loading) return h('div', { className: 'clx-detail clx-muted' }, t('loading'))
-  if (st.error) return h('div', { className: 'clx-detail clx-err' }, fmt(t('failed'), { msg: st.error }))
-  const part = st.v?.parts.find((p) => p.type === 'tool-call' && p.callId !== undefined && p.callId === x.id)
-    ?? st.v?.parts.find((p) => p.type === 'tool-call' && p.name === x.name)
-  return h('div', { className: 'clx-detail', onClick: (e) => e.stopPropagation() },
-    h('div', { className: 'clx-pair' },
-      part
-        ? h(RichText, { t, bare: true, text: part.text || '', hint: 'code', label: `${t('pair.call')} · ${x.name} · #${x.callSeq}`, meta: `${fmtInt(part.chars)} ${t('ui.chars')} · ≈${fmtK(part.tokensEst)} tok`, metaTitle: x.id, action: h(FilePreview, { ctx, sessionId, cwd, t, file: toolFilePath(x.name, part.text, null, cwd) }) })
-        : h('div', { className: 'clx-pair-note' }, t('pair.noCall')),
-      x.resultSeq !== undefined ? h(PairedResult, { sessionId, seq: x.resultSeq, t }) : h('div', { className: 'clx-pair-note' }, t('pair.pending'))))
+  const st = useNode(sessionId, x.callSeq, x.callSeq !== undefined)
+  const errSeq = useMemo(() => new Set(x.isError && x.resultSeq !== undefined ? [x.resultSeq] : []), [x.isError, x.resultSeq])
+  if (x.callSeq !== undefined && !st) return h('div', { className: 'clx-inv1-body clx-muted' }, t('loading'))
+  if (st?.error) return h('div', { className: 'clx-inv1-body clx-err' }, fmt(t('failed'), { msg: st.error }))
+  const part = st?.v?.parts.find((p) => p.type === 'tool-call' && p.callId !== undefined && p.callId === x.id)
+    ?? st?.v?.parts.find((p) => p.type === 'tool-call' && p.name === x.name)
+  return h('div', { className: 'clx-inv1-body', onClick: (e) => e.stopPropagation() },
+    h(ToolCard, {
+      name: x.name, callText: part ? part.text || '' : undefined, callSeq: x.callSeq, callTok: part?.tokensEst,
+      resSeqs: x.resultSeq !== undefined ? [x.resultSeq] : [], pending: x.resultSeq === undefined,
+      sessionId, t, ctx, cwd, onAsk: null, errSeq,
+    }))
 }
 
-/** Every call of one tool, oldest first, each with its result. */
+/** Every call of one tool, oldest first, each with its result; earlier ones arrive as you scroll up. */
 function ToolInvocations({ data, name, sessionId, t, ctx, cwd }) {
   const [openKey, setOpenKey] = useState(null)
-  const [limit, setLimit] = useState(20)
+  const [limit, setLimit] = useState(30)
   const list = useMemo(() => (data.invocations || []).filter((x) => x.name === name), [data.invocations, name])
-  const max = Math.max(1, ...list.map((x) => (x.callTokens || 0) + (x.resultTokens || 0)))
   const from = Math.max(0, list.length - limit)
   return h('div', { className: 'clx-expand' },
     h('div', { className: 'clx-muted', style: { fontSize: 12, marginBottom: 4 } }, fmt(t('tools.invocations'), { n: list.length })),
-    from > 0 ? h('button', { className: 'clx-chipbtn', style: { marginBottom: 6 }, onClick: () => setLimit(limit + 30) }, fmt(t('tools.earlier'), { n: Math.min(30, from) })) : null,
-    list.slice(from).map((x) => {
+    from > 0 ? h(AutoMore, { key: `earlier${limit}`, label: fmt(t('tools.earlier'), { n: Math.min(30, from) }), onMore: () => setLimit((l) => l + 30) }) : null,
+    h('div', { className: 'clx-inv1-list' }, list.slice(from).map((x) => {
       const key = x.id ?? `${x.callSeq}-${x.resultSeq}`
       const open = openKey === key
-      return h('div', { key, className: `clx-node${open ? ' open' : ''}`, style: { '--cat': CAT_COLOR.toolResults } },
-        h(InvocationRow, { x, t, max, open, onClick: () => setOpenKey(open ? null : key) }),
+      return h(React.Fragment, { key },
+        h(InvocationRow, { x, t, open, onClick: () => setOpenKey(open ? null : key) }),
         open ? h(InvocationDetail, { sessionId, x, t, ctx, cwd }) : null)
-    }))
+    })))
 }
 
 /** A message on one line: what kind it is, what it says, what it costs. A call carries its results. */
@@ -1650,15 +1858,11 @@ function Commands({ data, t, sessionId }) {
       h('span', { className: 'clx-cmd-status' }, STATUS.map(([k, cls]) => h('button', {
         key: k, className: `clx-cmd-sbtn ${cls}`, 'aria-pressed': status === k, onClick: () => setStatus(status === k && k !== 'all' ? 'all' : k),
         title: k === 'slow' ? fmt(t('cmd.slowTip'), { s: Math.round((data.slowMs || 10000) / 1000) }) : k === 'bg' ? t('cmd.bgTip') : undefined,
-      }, t(`cmd.${k}`), h('b', null, counts[k]))))),
+      }, t(`cmd.${k}`), h('b', null, counts[k]), k === 'failed' && counts.failed ? h('small', null, ` · ${pct(counts.failed, counts.all)}`) : null))),
+      h('span', { className: 'clx-chead-meta', title: t('cmd.totalTime') }, `${t('cmd.totalShort')} ${fmtMs(total)}`)),
     h('div', { className: 'clx-cmd' },
       h('div', { className: 'clx-cmd-side' },
-        h('div', { className: 'clx-cmd-h' }, t('cmd.summary')),
-        h('div', { className: 'clx-cmd-tiles' },
-          h('div', { className: 'clx-cmd-tile' }, h('b', null, fmtInt(counts.all)), h('span', null, t('cmd.runs'))),
-          h('div', { className: 'clx-cmd-tile' }, h('b', { className: 'accent' }, fmtMs(total)), h('span', null, t('cmd.totalTime'))),
-          h('div', { className: 'clx-cmd-tile', role: 'button', tabIndex: 0, onClick: () => setStatus('failed') }, h('b', { className: counts.failed ? 'bad' : '' }, counts.failed), h('span', null, fmt(t('cmd.failRate'), { p: pct(counts.failed, counts.all) }))),
-          h('div', { className: 'clx-cmd-tile', role: 'button', tabIndex: 0, onClick: () => setStatus('bg') }, h('b', { className: counts.bg ? 'bgc' : '' }, counts.bg), h('span', null, t('cmd.bg')))),
+        // the counts live on the filter chips in the header; the side keeps what stands out and the programs
         h('div', { className: 'clx-cmd-h' }, t('cmd.notable')),
         slowest && slowest.slow || mostFailed ? h('div', { className: 'clx-cmd-notes' },
           slowest && slowest.slow ? h('div', { className: 'clx-cmd-note', role: 'button', tabIndex: 0, onClick: () => reveal(slowest), title: slowest.command },
@@ -1696,19 +1900,18 @@ function Commands({ data, t, sessionId }) {
         list.length > limit ? h('button', { className: 'clx-chipbtn', style: { marginTop: 8 }, onClick: () => setLimit(limit + 100) }, fmt(t('cmd.more'), { n: Math.min(100, list.length - limit) })) : null)))
 }
 
-/** One tool on one line: name, what it costs, how often it ran. */
-function ToolLine({ name, color, kind, bar, count, errs, tok, sel, onClick, title, hot = false }) {
+/** One tool on one line: name, what its calls took, how often it ran, its use and its definition in tokens. */
+function ToolLine({ name, color, bar, count, errs, tok, def, sel, onClick, title, hot = false, dim = false }) {
   return h('div', {
-    className: `clx-tl${sel ? ' sel' : ''}${hot ? ' hot' : ''}`, role: 'button', tabIndex: 0, 'aria-pressed': !!sel, onClick, title,
+    className: `clx-tl${sel ? ' sel' : ''}${hot ? ' hot' : ''}${dim ? ' dim' : ''}`, role: 'button', tabIndex: 0, 'aria-pressed': !!sel, onClick, title,
     onKeyDown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onClick() } },
   },
     h('i', { className: 'clx-dot', style: { background: color } }),
     h('code', { className: 'nm' }, name),
-    h('span', { className: 'kd' }, kind || ''),
     h('span', { className: 'bar' }, bar),
-    count !== undefined ? h('span', { className: 'ct' }, count) : null,
-    errs ? h('span', { className: 'er' }, `⚠${errs}`) : h('span', { className: 'er' }),
-    h('span', { className: 'tk' }, tok))
+    h('span', { className: 'ct' }, count, errs ? h('span', { className: 'er' }, ` ⚠${errs}`) : null),
+    h('span', { className: 'tk' }, tok),
+    h('span', { className: 'df' }, def))
 }
 
 /** A tool opened: its calls this session (each with its result), then its definition. */
@@ -1735,7 +1938,7 @@ function Tools({ data, t, sessionId, ctx, cwd, diff }) {
   const wide = rootW >= 760
   const [sel, setSel] = useState(null)
   const [q, setQ] = useState('')
-  const [allDefs, setAllDefs] = useState(false)
+  const [idleLimit, setIdleLimit] = useState(12)
   const tools = data.tools || []
   const stats = useMemo(() => [...(data.toolStats || [])].sort((a, b) => (b.callTokens + b.resultTokens) - (a.callTokens + a.resultTokens)), [data.toolStats])
   const errsBy = useMemo(() => {
@@ -1746,11 +1949,12 @@ function Tools({ data, t, sessionId, ctx, cwd, diff }) {
   const defBy = useMemo(() => new Map<string, any>(tools.map((x) => [x.name, x])), [tools])
   const query = q.trim().toLowerCase()
   const match = (x) => !query || x.name.toLowerCase().includes(query) || (x.description || '').toLowerCase().includes(query)
-  const used = stats.filter((x) => match({ name: x.name, description: defBy.get(x.name)?.description }))
-  const defs = [...tools].sort((a, b) => b.tokensCal - a.tokensCal).filter(match)
-  const defsShown = allDefs || query ? defs : defs.slice(0, 10)
+  const statBy = useMemo(() => new Map<string, any>(stats.map((x) => [x.name, x])), [stats])
+  // one list: the tools that ran, by what they took; then the ones only defined, by what their definition costs
+  const usedRows = stats.filter((x) => x.calls > 0).filter((x) => match({ name: x.name, description: defBy.get(x.name)?.description }))
+  const idle = [...tools].filter((x) => !(statBy.get(x.name)?.calls > 0)).sort((a, b) => b.tokensCal - a.tokensCal).filter(match)
+  const idleShown = query ? idle : idle.slice(0, idleLimit)
   const useMax = Math.max(1, ...stats.map((x) => x.callTokens + x.resultTokens))
-  const defMax = Math.max(1, ...tools.map((x) => x.tokensCal))
   const callsTotal = stats.reduce((s, x) => s + x.calls, 0)
   const resTotal = stats.reduce((s, x) => s + x.resultTokens, 0)
   const errTotal = Object.values<any>(errsBy).reduce((a, b) => a + b, 0)
@@ -1761,6 +1965,8 @@ function Tools({ data, t, sessionId, ctx, cwd, diff }) {
   const pick = (name) => setSel(current === name && !wide ? null : name)
   const panel = (name) => h(ToolPanel, { key: name, data, name, t, sessionId, ctx, cwd })
   const inline = (name) => (!wide && current === name ? h('div', { className: 'clx-tl-inline' }, panel(name)) : null)
+  const defTip = (d) => (d ? [d.kind === 'mcp' ? `MCP · ${d.server}` : t('tools.system'), fmt(t('tools.paramsShort'), { n: d.params }), `${t('tools.defTok')} ${fmtInt(Math.round(d.tokensCal))}`, d.description].filter(Boolean).join(' · ') : t('tools.noDef'))
+  const colorOf = (d) => (d?.kind === 'mcp' ? CAT_COLOR.mcpTools : d ? CAT_COLOR.systemTools : CAT_COLOR.other)
 
   const list = h('div', { className: 'clx-tlists' },
     h('div', { className: 'clx-msgsearch clx-tsearch' },
@@ -1770,37 +1976,35 @@ function Tools({ data, t, sessionId, ctx, cwd, diff }) {
 
     h('div', { className: 'clx-card clx-tcard' },
       h('div', { className: 'clx-card-head' },
-        h('h4', null, t('tools.usage')),
+        h('h4', null, t('tools.list')),
+        h('span', { className: 'clx-muted' }, fmt(t('tools.listMeta'), { d: tools.length, u: stats.filter((x) => x.calls > 0).length })),
         h('span', { className: 'clx-tlegend' },
           h('span', null, h('i', { style: { background: CAT_COLOR.toolCalls } }), t('pair.call')),
           h('span', null, h('i', { style: { background: CAT_COLOR.toolResults } }), t('pair.result')))),
-      used.length ? used.map((x) => h(React.Fragment, { key: x.name },
-        h(ToolLine, {
-          name: x.name, color: CAT_COLOR.toolResults, sel: current === x.name, onClick: () => pick(x.name), hot: hotTools.has(x.name),
-          title: `${t('pair.call')} ${fmtInt(x.callTokens)} + ${t('pair.result')} ${fmtInt(x.resultTokens)} · ${t('tools.col.max')} ${fmtInt(x.maxResult)}`,
-          bar: h(React.Fragment, null,
-            h('span', { style: { width: `${x.callTokens / useMax * 100}%`, background: CAT_COLOR.toolCalls } }),
-            h('span', { style: { width: `${x.resultTokens / useMax * 100}%`, background: CAT_COLOR.toolResults } })),
-          count: `×${x.calls}`, errs: errsBy[x.name], tok: fmtK(x.callTokens + x.resultTokens),
-        }),
-        inline(x.name))) : h('div', { className: 'clx-muted clx-tempty' }, query ? t('msg.none') : t('tools.noUse'))),
-
-    h('div', { className: 'clx-card clx-tcard' },
-      h('div', { className: 'clx-card-head' },
-        h('h4', null, t('tools.defsShort')),
-        h('span', { className: 'clx-muted' }, t('tools.defsNote'))),
-      defsShown.map((x) => {
-        const color = x.kind === 'mcp' ? CAT_COLOR.mcpTools : CAT_COLOR.systemTools
+      h('div', { className: 'clx-tl head' },
+        h('i', null), h('span', null, t('tools.h.name')), h('span', null, t('tools.h.use')), h('span', { className: 'ct' }, t('tools.h.calls')),
+        h('span', { className: 'tk', title: 'tokens' }, t('tools.h.tok')), h('span', { className: 'df', title: 'tokens' }, t('tools.h.def'))),
+      usedRows.length ? usedRows.map((x) => {
+        const d = defBy.get(x.name)
         return h(React.Fragment, { key: x.name },
           h(ToolLine, {
-            name: x.name, color, kind: x.kind === 'mcp' ? `MCP · ${x.server}` : null, sel: current === x.name, onClick: () => pick(x.name), title: x.description,
-            bar: h('span', { style: { width: `${x.tokensCal / defMax * 100}%`, background: color } }),
-            count: fmt(t('tools.paramsShort'), { n: x.params }), tok: fmtK(x.tokensCal),
+            name: x.name, color: colorOf(d), sel: current === x.name, onClick: () => pick(x.name), hot: hotTools.has(x.name),
+            title: `${t('pair.call')} ${fmtInt(x.callTokens)} + ${t('pair.result')} ${fmtInt(x.resultTokens)} · ${t('tools.col.max')} ${fmtInt(x.maxResult)}\n${defTip(d)}`,
+            bar: h(React.Fragment, null,
+              h('span', { style: { width: `${x.callTokens / useMax * 100}%`, background: CAT_COLOR.toolCalls } }),
+              h('span', { style: { width: `${x.resultTokens / useMax * 100}%`, background: CAT_COLOR.toolResults } })),
+            count: `×${x.calls}`, errs: errsBy[x.name], tok: fmtK(x.callTokens + x.resultTokens), def: d ? fmtK(d.tokensCal) : '—',
           }),
           inline(x.name))
-      }),
-      !query && defs.length > 10 ? h('button', { className: 'clx-chipbtn clx-tmore', onClick: () => setAllDefs(!allDefs) },
-        allDefs ? t('ui.collapseAll') : fmt(t('tools.showAllDefs'), { n: defs.length })) : null,
+      }) : h('div', { className: 'clx-muted clx-tempty' }, query ? t('msg.none') : t('tools.noUse')),
+      idle.length ? h('div', { className: 'clx-tsub' }, fmt(t('tools.idle'), { n: idle.length })) : null,
+      idleShown.map((x) => h(React.Fragment, { key: x.name },
+        h(ToolLine, {
+          name: x.name, color: colorOf(x), sel: current === x.name, onClick: () => pick(x.name), dim: true, title: defTip(x),
+          bar: null, count: '—', tok: '', def: fmtK(x.tokensCal),
+        }),
+        inline(x.name))),
+      !query && idle.length > idleShown.length ? h(AutoMore, { key: `idle${idleLimit}`, label: fmt(t('tools.idleMore'), { n: idle.length - idleShown.length }), onMore: () => setIdleLimit(idleLimit + 30) }) : null,
       (data.deferred || []).length ? h('div', { className: 'clx-tdeferred' },
         h('span', { className: 'clx-muted' }, fmt(t('tools.deferredN'), { n: data.deferred.length })),
         data.deferred.map((x) => h('code', { key: x.name, title: x.description }, x.name))) : null))
@@ -2435,7 +2639,10 @@ function EffCacheCard({ eff, t, pickIdx, onSel }) {
   if (run.length) segs.push(run)
   const path = (g) => g.map((s, j) => `${j ? 'L' : 'M'}${x(s.i).toFixed(1)},${y(s.hit).toFixed(1)}`).join(' ')
   const turnStarts = steps.filter((s) => s.i === 0 || steps[s.i - 1].st.turn !== s.st.turn)
-  const every = turnStarts.length <= 40 ? 1 : Math.ceil(turnStarts.length / 40)
+  // a turn's label shows only where it does not run into the last one shown
+  const labelled = new Set()
+  let lastX = -Infinity
+  for (const s of turnStarts) if (x(s.i) - lastX >= 30) { labelled.add(s.i); lastX = x(s.i) }
   const avg = eff.tot.hit
   const hv = hover !== null ? steps[hover] : null
   const onMove = (e) => {
@@ -2451,9 +2658,9 @@ function EffCacheCard({ eff, t, pickIdx, onSel }) {
         h('line', { x1: P.l, x2: W - P.r, y1: y(f), y2: y(f), stroke: 'var(--dsw-alias-border-l1)' }),
         h('text', { x: P.l - 6, y: y(f) + 3, textAnchor: 'end' }, `${f * 100}%`))),
       avg !== null ? h('line', { x1: P.l, x2: W - P.r, y1: y(avg), y2: y(avg), stroke: 'var(--dsw-alias-label-tertiary)', strokeDasharray: '3 4' }) : null,
-      turnStarts.map((s, ti) => ti % every === 0 ? h('g', { key: `t${s.i}` },
+      turnStarts.map((s) => h('g', { key: `t${s.i}` },
         s.i > 0 ? h('line', { x1: x(s.i), x2: x(s.i), y1: P.t, y2: H - P.b, stroke: 'var(--dsw-alias-border-l1)', strokeDasharray: '2 4' }) : null,
-        h('text', { x: x(s.i) + 3, y: H - P.b + 13 }, `T${s.st.turn}`)) : null),
+        labelled.has(s.i) ? h('text', { x: x(s.i) + 3, y: H - P.b + 13 }, `T${s.st.turn}`) : null)),
       steps.filter((s) => s.compacted).map((s) => h('g', { key: `c${s.i}` },
         h('line', { x1: x(s.i), x2: x(s.i), y1: P.t, y2: H - P.b, stroke: 'var(--dsw-alias-state-warn-primary)', strokeDasharray: '4 3', opacity: 0.7 }),
         h('text', { x: x(s.i), y: P.t - 3, textAnchor: 'middle', fill: 'var(--dsw-alias-state-warn-primary)' }, '✂'))),
@@ -2473,7 +2680,7 @@ function EffCacheCard({ eff, t, pickIdx, onSel }) {
 
 /** The steps where the cache collapsed, each with a jump to the step and its messages. */
 function EffBustCard({ data, eff, t, onSel, onJump }) {
-  return h('div', { className: 'clx-card' },
+  return h('div', { className: 'clx-card span2' },
     h(CardHead, { t, icon: 'compress', title: t('ef.bust.title'), meta: eff.busts.length ? fmt(t('dg.count'), { n: eff.busts.length }) : null }),
     h('div', { className: 'clx-note', style: { marginBottom: 6 } }, t('ef.bust.hint')),
     eff.busts.length ? eff.busts.map((x) => {
@@ -2491,21 +2698,28 @@ function EffBustCard({ data, eff, t, onSel, onJump }) {
 
 /** What each request cost: input split by cache behaviour, plus output, as per-step bars. */
 function EffCostCard({ eff, t, pickIdx, onSel }) {
-  const scroller = useRef(null)
+  const [boxRef, boxW] = useWidth(600)
   const steps = eff.steps
-  useLayoutEffect(() => {
-    const el = scroller.current
-    if (el) el.scrollLeft = el.scrollWidth
-  }, [steps.length])
+  const nTurns = steps.filter((x) => x.i === 0 || steps[x.i - 1].st.turn !== x.st.turn).length
+  // bars and turn gaps share the width; a label shows only where it does not run into the last one
+  const per = Math.max(0.5, (boxW - nTurns * 3) / Math.max(1, steps.length))
+  const labelled = new Set()
+  let lastX = -Infinity
+  let px = 0
+  for (const x of steps) {
+    const newTurn = x.i === 0 || steps[x.i - 1].st.turn !== x.st.turn
+    if (newTurn) { px += 3; if (px - lastX >= 30) { labelled.add(x.i); lastX = px } }
+    px += per
+  }
   const peak = Math.max(1, ...steps.map((x) => x.prompt + (x.u?.output || 0)))
   const segsOf = (x) => x.u ? [
     { k: 'cr', v: x.u.cacheRead || 0 }, { k: 'cw', v: x.u.cacheWrite || 0 }, { k: 'in', v: x.u.input || 0 }, { k: 'out', v: x.u.output || 0 },
   ] : []
   const label = { cr: 'ov.cacheRead', cw: 'ov.cacheWrite', in: 'ov.uncached', out: 'ov.output' }
-  return h('div', { className: 'clx-card' },
+  return h('div', { className: 'clx-card span2' },
     h(CardHead, { t, icon: 'stats', title: t('ef.cost.title') }),
-    h('div', { className: 'clx-stbars-wrap' },
-      h('div', { className: 'clx-stbars', ref: scroller },
+    h('div', { className: 'clx-stbars-wrap', ref: boxRef },
+      h('div', { className: `clx-stbars fit${per >= 4 ? ' roomy' : ''}` },
         steps.map((x) => {
           const newTurn = x.i === 0 || steps[x.i - 1].st.turn !== x.st.turn
           const total = x.prompt + (x.u?.output || 0)
@@ -2517,7 +2731,7 @@ function EffCostCard({ eff, t, pickIdx, onSel }) {
           },
             h('span', { className: 'col', style: { height: `${Math.max(2, total / peak * 100)}%` } },
               segsOf(x).map((g) => g.v > 0 ? h('i', { key: g.k, style: { flexGrow: g.v, background: EFF_COLOR[g.k] } }) : null)),
-            newTurn ? h('span', { className: 'lbl' }, `T${x.st.turn}`) : null)
+            labelled.has(x.i) ? h('span', { className: 'lbl' }, `T${x.st.turn}`) : null)
         }))),
     h('div', { className: 'clx-stlegend', style: { marginTop: 6 } },
       ['cr', 'cw', 'in', 'out'].map((k) => h('span', { key: k },
@@ -2564,9 +2778,10 @@ function EfficiencyView({ data, flow, stats, t, series, diff, onSel, onJump }) {
   return h('div', { className: 'clx-dash clx-eff' },
     // Token 统计 and the request totals were two cards repeating input, output and hit rate
     h(TokenMixCard, { stats, t, eff: { ...eff, all: series.length }, className: 'span2' }),
+    // the two per-step charts run the full width, one above the other, then the steps where the cache broke
     h(EffCacheCard, { eff, t, pickIdx, onSel }),
-    h(EffBustCard, { data, eff, t, onSel, onJump }),
     h(EffCostCard, { eff, t, pickIdx, onSel }),
+    h(EffBustCard, { data, eff, t, onSel, onJump }),
     h(EffTurnCard, { eff, t, onSel }))
 }
 
@@ -2922,7 +3137,7 @@ function FlowTab({ sessionId, liveKey, bd, t, onJump }) {
     : (() => {
       const ph = live?.phase || 'idle'
       return h('div', { className: 'clx-card' },
-        h('h4', null, t('flow.live')),
+        h(CardHead, { t, icon: 'gauge', title: t('flow.live') }),
         h('div', { className: 'clx-flow-status' },
           h('i', { className: `clx-live-dot${ph === 'idle' ? '' : ' on'}`, style: { background: LIVE_COLOR[ph] } }),
           h('b', null, t(`flow.live.${ph}`)),
@@ -2953,13 +3168,14 @@ function FlowTab({ sessionId, liveKey, bd, t, onJump }) {
 
   return h('div', { className: 'clx-flow-wrap' },
     h('div', { className: 'clx-card clx-flow-diagram' },
+      h(CardHead, { t, icon: 'flow', title: t('flow.diagram') }),
       h('div', { className: 'clx-muted', style: { fontSize: 11.5, marginBottom: 4 } }, sel ? fmt(t('flow.legend.sel'), { t: sel.turn, s: sel.step }) : t('flow.legend.live')),
       h(FlowDiagram, { t, totals: data.counts || {}, badges, path, focus, phase, goal: g, onPick: pickStage })),
     h('div', { className: 'clx-flow-side-panel' },
       statusCard,
 
       g ? h('div', { className: 'clx-card' },
-        h('h4', null, t('flow.goal')),
+        h(CardHead, { t, icon: 'messages', title: t('flow.goal') }),
         h('div', { style: { fontWeight: 600, marginBottom: 4 } }, g.objective),
         h('div', { className: 'clx-kv' },
           kv(t('flow.goal.phase'), t(`flow.phase.${g.phase}`) || g.phase),
@@ -2969,7 +3185,7 @@ function FlowTab({ sessionId, liveKey, bd, t, onJump }) {
           h('span', { className: 'clx-muted' }, fmtTime(x.time)), ` ${x.operation}${x.phase ? ` → ${x.phase}` : ''}`))) : null) : null,
 
       h('div', { className: 'clx-card' },
-        h('h4', null, `${t('flow.trajectory')} · ${fmt(t('flow.stepCount'), { n: steps.length + (data.stepsTruncated || 0) })}`),
+        h(CardHead, { t, icon: 'trend', title: t('flow.trajectory'), meta: fmt(t('flow.stepCount'), { n: steps.length + (data.stepsTruncated || 0) }) }),
         data.stepsTruncated ? h('div', { className: 'clx-muted', style: { fontSize: 11.5 } }, fmt(t('flow.stepsTruncated'), { n: data.stepsTruncated })) : null,
         steps.length ? h('div', { className: 'clx-flow-steps', ref: listRef, onScroll: onListScroll }, turnNums.map((n) => {
           const tu = turnsInfo.get(n) || ({} as any)
@@ -3097,17 +3313,91 @@ function Kpi({ v, k, sub = null, tone = '', onClick = null, title = undefined })
     h('b', null, v), h('span', { className: 'k' }, k), sub ? h('span', { className: 'sub' }, sub) : null)
 }
 
-function topEntries(obj, n) {
-  const all = (Object.entries(obj || {}) as [string, number][]).sort((a, b) => b[1] - a[1])
-  return { top: all.slice(0, n), rest: all.length - Math.min(n, all.length) }
+function tokParts(stats, t) {
+  const total = usageTotal(stats.usage)
+  const mixSum = MIX_KEYS.reduce((a, k) => a + (stats.mix[k] || 0), 0) || 1
+  return MIX_KEYS.map((k) => ({ k, label: t(`mix.${k}`), color: MIX_COLOR[k], v: stats.mix[k] || 0, sub: `≈${fmtK((stats.mix[k] || 0) / mixSum * total)}` })).sort((a, b) => b.v - a.v)
 }
 
-/** 上下文统计: counts, cost, and the tools and programs the agent used most. */
-function StatsCard({ data, flow, stats, t, onFleet, onShow, ctx }) {
+function timeParts(stats, t) {
+  const T = stats.timing
+  const total = Math.max(T.active, TIME_KEYS.reduce((a, k) => a + (T[k] || 0), 0))
+  const n = { wait: T.requests, thinking: T.thinkBlocks, answer: T.answerBlocks, toolArgs: T.argBlocks, toolExec: T.execs, other: 0 }
+  const unit = { wait: 'd.times', thinking: 'd.blocks', answer: 'd.blocks', toolArgs: 'd.blocks', toolExec: 'd.times', other: '' }
+  const parts = TIME_KEYS.map((k) => ({ k, label: t(`time.${k}`), color: TIME_COLOR[k], v: T[k] || 0, sub: `${fmtDur(T[k] || 0)}${n[k] ? ` · ${fmt(t(unit[k]), { n: n[k] })}` : ''}` }))
+  const speed = T.genMs > 0 ? Math.round(T.outTok / (T.genMs / 1000)) : null
+  return { parts, total, speed }
+}
+
+function SumNum({ v, k, dim = false, tone = '' }) {
+  return h('span', { className: `n${dim ? ' dim' : ''}${tone ? ` ${tone}` : ''}` }, h('b', null, v), k ? h('span', { className: 'u' }, k) : null)
+}
+
+/** A small overview card: a quiet title, a few numbers, a line under them; one that leads somewhere is a button. */
+function MiniCard({ title, aside = null, onClick = null, tip = undefined, children }) {
+  return h(onClick ? 'button' : 'div', { className: `clx-card clx-mini${onClick ? ' link' : ''}`, type: onClick ? 'button' : undefined, onClick: onClick || undefined, title: tip },
+    h('div', { className: 'mh' }, h('span', { className: 'tt' }, title), aside, onClick ? h('span', { className: 'go' }, '›') : null),
+    children)
+}
+
+/** A bar card under the small ones: the figure, its bar and legend, and the page behind it. */
+function BarCard({ icon, title, meta = null, more, t, num, sub = null, tip = undefined, tone = '', children }) {
+  return h('div', { className: 'clx-card clx-barcard' },
+    h(CardHead, { t, icon, title, meta, more }),
+    h('div', { className: `num${tone ? ` ${tone}` : ''}`, title: tip }, num),
+    sub ? h('div', { className: 'sub' }, sub) : null,
+    children)
+}
+
+/** Every step's cache hit as a tiny bar, the steps where the cache broke in red. */
+function HitSpark({ steps }) {
+  const shown = steps.filter((x) => x.hit !== null).slice(-40)
+  if (!shown.length) return null
+  return h('div', { className: 'clx-hitspark', 'aria-hidden': true },
+    shown.map((x) => h('i', { key: x.i, className: x.bust ? 'bust' : undefined, style: { height: `${Math.max(6, x.hit * 100)}%` } })))
+}
+
+/** The window's parts as a table: share of what is used, size, and what the newest step changed; the small ones folded into one line. */
+function CatTable({ cats, s, t, delta, toolN, active, onHover, onPick }) {
+  const [all, setAll] = useState(false)
+  const rows = cats.filter((c) => c.tokens > 0).sort((a, b) => b.tokens - a.tokens)
+  const first = all ? rows : rows.slice(0, 5)
+  const rest = rows.slice(first.length)
+  const note = (c) => (c.key === 'systemTools' && toolN ? fmt(t('ct.defs'), { n: toolN }) : c.count > 1 ? fmt(t('ct.items'), { n: c.count }) : '')
+  const row = (c) => {
+    const d = delta[c.key] || 0
+    const nt = note(c)
+    return h('button', {
+      key: c.key, type: 'button', className: `clx-ctrow${active === c.key ? ' on' : ''}`, title: t('ct.open'),
+      onMouseEnter: () => onHover(c.key), onMouseLeave: () => onHover(null), onFocus: () => onHover(c.key), onBlur: () => onHover(null),
+      onClick: () => onPick(c.key),
+    },
+      h('span', { className: 'nm' }, h('i', { className: 'clx-dot', style: { background: c.color } }), h('span', { className: 'l' }, c.label), nt ? h('span', { className: 'c' }, nt) : null),
+      h('span', { className: `d${d >= 1 ? ' up' : d <= -1 ? ' down' : ''}` }, Math.abs(d) >= 1 ? dsign(d) : ''),
+      h('span', { className: 'p' }, pct(c.tokens, s.used, 0)),
+      h('b', { className: 'v' }, fmtK(c.tokens)))
+  }
+  const more = rows.length > 5
+  return h('div', { className: 'clx-cattab', 'data-active': active ? '' : undefined },
+    h('div', { className: 'clx-ctrow head' },
+      h('span', { className: 'nm' }, t('ct.cat')), h('span', { className: 'd' }, t('ct.step')), h('span', { className: 'p' }, t('ct.share')), h('span', { className: 'v' }, 'tokens')),
+    first.map(row),
+    h(more ? 'button' : 'div', { className: `clx-ctrest${more ? ' link' : ''}`, type: more ? 'button' : undefined, onClick: more ? () => setAll(!all) : undefined },
+      rest.length
+        ? h('span', { className: 'rest' }, h('b', null, fmt(t('ct.rest'), { n: rest.length })), ` ${rest.map((c) => `${c.label} ${fmtK(c.tokens)}`).join(' · ')}`)
+        : more ? h('span', { className: 'rest' }, h('b', null, t('ct.less'))) : null,
+      h('span', { className: 'gb' }, [s.buffer > 0 ? `${t('g.buffer')} ${fmtK(s.buffer)}` : null, `${t('g.free')} ${fmtK(s.free)}`].filter(Boolean).join(' · '))))
+}
+
+/** The top of the overview: four small cards (the conversation, the cache, compaction, where the context came from), then the window with every part beside the bill and the clock stacked. */
+function SummaryCards({ data, flow, stats, t, onPage, onShow, onShowCat, ctx, eff, lastDiff }) {
+  const [pick, setPick] = useState(null)
+  const [hov, setHov] = useState(null)
+  const s = summarize(data)
+  const m = data.measured || {}
+  const comp = s.comp
   const turns = (flow?.turns || []).length || stats?.turns || 0
   const steps = flow ? (flow.steps || []).length + (flow.stepsTruncated || 0) : stats?.steps || 0
-  const calls = (data.invocations || []).length
-  const errs = (data.invocations || []).filter((x) => x.isError).length
   const c = stats?.counts || {}
   const kids = stats?.children || []
   const kidTok = kids.reduce((a, k) => a + usageTotal(k.usage), 0)
@@ -3115,41 +3405,106 @@ function StatsCard({ data, flow, stats, t, onFleet, onShow, ctx }) {
   const g = flow?.goal
   const costTip = fmt(t('d.costTip'), { r: stats?.cnyPerUsd ?? 7.2 })
   const hit = stats ? hitOf(stats.usage) : null
-  // the most used tools and programs are on the 工具与命令 card, so they are not repeated here
-  return h('div', { className: 'clx-card span2 clx-dstats' },
-    h(CardHead, { t, icon: 'stats', title: t('d.stats'), meta: [data.model, data.reasoningEffort].filter(Boolean).join(' · ') }),
-    h(LiveLine, { flow, t }),
-    h('div', { className: 'clx-kpis' },
-      h(Kpi, { v: fmtInt(turns), k: t('d.turns') }),
-      h(Kpi, { v: fmtInt(steps), k: t('d.steps') }),
-      h(Kpi, { v: fmtInt(calls), k: t('d.calls'), sub: errs ? fmt(t('d.failN'), { n: errs }) : null, tone: errs ? 'warn' : '', onClick: () => onShow('tools') }),
-      h(Kpi, { v: stats ? fmtInt(stats.userInputs) : '—', k: t('d.userInputs'), onClick: () => onShow('user') }),
-      h(Kpi, { v: stats ? `${c.inject + c.skill || 0} / ${c.compact || 0} / ${c.prune || 0}` : '—', k: t('d.ctxEvents'), onClick: () => onShow('events') }),
-      stats ? h(Kpi, { v: hit === null ? '—' : pct(hit, 1, 2), k: t('d.hit') }) : null),
-    h('div', { className: 'clx-kvline' },
-      h('span', { className: 'it', title: costTip },
-        h('span', { className: 'k' }, t('d.self')),
-        h('b', null, stats ? fmtK(usageTotal(stats.usage)) : '—'),
-        h('span', { className: 'clx-muted' }, stats ? (stats.costKnown || stats.priced ? fmtCny(stats.cost) : t('d.noPrice')) : '')),
-      kids.length ? h('button', { className: 'it link', onClick: onFleet, title: t('d.toFleet') },
-        h('span', { className: 'k' }, fmt(t('d.kids'), { n: kids.length })),
-        h('b', null, fmtK(kidTok)),
-        h('span', { className: 'clx-muted' }, `${fmtCny(kidCost)} ›`)) : null,
-      stats?.parentInfo ? h('button', { className: 'it link', onClick: () => openSession(ctx, stats.parentInfo.id, KIND, { label: t('tab.title'), title: stats.parentInfo.title }) },
-        h('span', { className: 'k' }, t('d.parent')),
-        h('b', null, stats.parentInfo.title || stats.parentInfo.id), h('span', { className: 'clx-muted' }, '›')) : null),
-    g ? h('div', { className: 'clx-goalline' },
-      h('b', null, t('flow.goal')),
-      h('span', { className: 'clx-pill' }, `${t(`flow.phase.${g.phase}`) || g.phase} · ${g.roundsStarted ?? 0}/${g.maxGoalRounds ?? '∞'}`),
-      h('span', { className: 'txt' }, g.objective)) : null)
+  const lr = m.lastRequest
+  const lrIn = lr ? (lr.inputTokens || 0) + (lr.cacheReadTokens || 0) + (lr.cacheWriteTokens || 0) : 0
+  const lastHit = lrIn > 0 ? (lr.cacheReadTokens || 0) / lrIn : null
+  const cats = CATS.map((k) => ({ key: k, label: t(`c.${k}`), color: CAT_COLOR[k], ...(s.byCat[k] || { tokens: 0, raw: 0, count: 0 }) }))
+  const warn = comp && comp.thresholdTokens ? (s.used >= comp.thresholdTokens ? 2 : s.used >= comp.thresholdTokens * 0.85 ? 1 : 0) : 0
+  const usedAnim = useCountUp(s.used)
+  const tok = stats ? tokParts(stats, t) : null
+  const tim = stats ? timeParts(stats, t) : null
+  const inj = c.inject + c.skill || 0
+  const compN = (data.compactionEvents || []).length
+  const thRatio = comp && comp.thresholdTokens ? (typeof comp.thresholdRatio === 'number' ? `${Math.round(comp.thresholdRatio * 100)}%` : pct(comp.thresholdTokens, s.win, 0)) : null
+  const delta = Object.fromEntries((lastDiff?.byCat || []).map((x) => [x.k, x.d]))
+  const dash = '—'
+  const pickCat = (k) => { setPick(pick === k ? null : k); if (k !== 'free' && k !== 'buffer') onShowCat(k) }
+  return h('div', { className: 'span2 clx-ovsum' },
+    h('div', { className: 'clx-ov4' },
+      h(MiniCard, { title: t('sum.conv') },
+        h('div', { className: 'gv' },
+          h(SumNum, { v: fmtInt(turns), k: t('sum.turns') }),
+          h(SumNum, { v: fmtInt(steps), k: t('sum.steps') }),
+          h('button', { className: 'n link', type: 'button', onClick: () => onShow('user'), title: t('sum.toUser') },
+            h('b', null, stats ? fmtInt(stats.userInputs) : dash), h('span', { className: 'u' }, t('sum.inputs')))),
+        h(LiveLine, { flow, t }),
+        g ? h('div', { className: 'clx-goalline' },
+          h('b', null, t('flow.goal')),
+          h('span', { className: 'clx-pill' }, `${t(`flow.phase.${g.phase}`) || g.phase} · ${g.roundsStarted ?? 0}/${g.maxGoalRounds ?? '∞'}`),
+          h('span', { className: 'txt' }, g.objective)) : null),
+      h(MiniCard, { title: t('d.hit'), onClick: () => onPage('eff'), tip: stats ? fmt(t('sum.hitTok'), { h: fmtK(stats.usage.cr), m: fmtK(stats.usage.in + stats.usage.cw) }) : undefined },
+        h('div', { className: 'gv' }, h(SumNum, { v: hit === null ? dash : pct(hit, 1, 1), k: null })),
+        h('div', { className: 'ms' }, [lastHit === null ? null : fmt(t('sum.lastReq'), { p: pct(lastHit, 1, 0) }), eff.busts.length ? fmt(t('sum.busts'), { n: eff.busts.length }) : null].filter(Boolean).join(' · ')
+          || (stats ? fmt(t('sum.hitTok'), { h: fmtK(stats.usage.cr), m: fmtK(stats.usage.in + stats.usage.cw) }) : '')),
+        h(HitSpark, { steps: eff.steps })),
+      h(MiniCard, { title: t('sum.comp'), onClick: () => onPage('policy') },
+        comp && comp.auto && comp.thresholdTokens
+          ? h('div', { className: 'gv' }, h('span', { className: `n${warn ? ' warn' : ''}` },
+            h('span', { className: 'u' }, comp.remainingTokens > 0 ? t('sum.compLeft') : ''), h('b', null, comp.remainingTokens > 0 ? fmtK(comp.remainingTokens) : t('pop.over'))))
+          : h('div', { className: 'gv' }, h(SumNum, { v: t('ov.off'), k: comp?.engine || null, dim: true })),
+        h('div', { className: 'ms' }, [comp && comp.thresholdTokens ? fmt(t('sum.compTh'), { v: fmtK(comp.thresholdTokens), r: thRatio }) : null, fmt(t('sum.compN'), { n: compN })].filter(Boolean).join(' · '))),
+      h(MiniCard, { title: t('sum.src'), onClick: () => onPage('sources') },
+        h('div', { className: 'gv' }, h(SumNum, { v: stats ? fmtInt(inj) : dash, k: t('sum.inject'), dim: stats && !inj })),
+        h('div', { className: 'ms' }, fmt(t('sum.srcLine'), {
+          s: fmtInt(c.skill || 0), c: fmtInt((data.skills || []).length), m: fmtInt((s.byCat as any).memory?.count || 0), f: stats ? fmtInt((stats.files || []).length) : dash,
+        })))),
+    h('div', { className: 'clx-ov3b' },
+      h(BarCard, {
+        t, icon: 'stats', title: t('sum.ctx'), more: () => onPage('policy'), tone: warn ? 'clx-warn' : '',
+        meta: [data.model, data.reasoningEffort].filter(Boolean).join(' · ') || null,
+        tip: `${[data.provider, data.model, data.reasoningEffort].filter(Boolean).join(' · ')}\n${t(`pop.src.${m.usedSource || 'estimate'}`)}`,
+        num: h(React.Fragment, null, h('b', null, fmtK(usedAnim)), h('span', { className: 'of' }, ` / ${fmtK(s.win)} · ${pct(usedAnim, s.win)}`)),
+      },
+        h(HeroBar, { cats, s, t, legend: false, active: hov || pick, pick, onHover: setHov, onPick: pickCat,
+          mark: comp && comp.auto && comp.thresholdTokens ? { v: comp.thresholdTokens, title: `${t('ov.threshold')} ${fmtK(comp.thresholdTokens)}` } : null }),
+        h(CatTable, { cats, s, t, delta, toolN: (data.tools || []).length, active: hov || pick, onHover: setHov, onPick: pickCat })),
+      h('div', { className: 'clx-ovstack' },
+      h(BarCard, {
+        t, icon: 'donut', title: t('sum.tok'), more: () => onPage('eff'), tip: costTip,
+        num: h(React.Fragment, null, h('b', null, stats ? fmtK(usageTotal(stats.usage)) : dash),
+          h('span', { className: 'of' }, stats ? ` ${stats.costKnown || stats.priced ? fmtCny(stats.cost) : t('d.noPrice')} · ${t('d.in')} ${fmtK(stats.usage.in + stats.usage.cr + stats.usage.cw)} · ${t('ef.stat.uncached')} ${fmtK(stats.usage.in + stats.usage.cw)} · ${t('d.out')} ${fmtK(stats.usage.out)}` : '')),
+      },
+        tok ? h(ShareBar, { parts: tok, t, legend: false, height: 9 }) : h('div', { className: 'clx-share' }),
+        tok ? h(ShareLine, { parts: tok }) : h('div', { className: 'clx-muted' }, t('loading')),
+        kids.length ? h('button', { className: 'clx-sr-link', onClick: () => onPage('fleet'), title: t('d.toFleet') },
+          fmt(t('d.kids'), { n: kids.length }), h('b', null, fmtK(kidTok)), `${fmtCny(kidCost)} ›`) : null,
+        stats?.parentInfo ? h('button', { className: 'clx-sr-link', onClick: () => openSession(ctx, stats.parentInfo.id, KIND, { label: t('tab.title'), title: stats.parentInfo.title }) },
+          t('d.parent'), h('b', null, stats.parentInfo.title || stats.parentInfo.id), '›') : null),
+      h(BarCard, {
+        t, icon: 'gauge', title: t('sum.time'), more: () => onPage('runtime'),
+        num: h(React.Fragment, null, h('b', null, tim ? fmtDur(stats.timing.active) || '0s' : dash),
+          h('span', { className: 'of' }, ` ${t('sum.active')}${tim?.speed ? ` · ${fmt(t('d.speed'), { n: tim.speed })}` : ''}`)),
+      },
+        tim ? h(ShareBar, { parts: tim.parts, total: tim.total, t, legend: false, height: 9 }) : h('div', { className: 'clx-share' }),
+        tim ? h(ShareLine, { parts: tim.parts, total: tim.total }) : h('div', { className: 'clx-muted' }, t('loading'))))))
+}
+
+/** 回合 on the overview: the newest turns first, what each added and how well it hit the cache. */
+function TurnsCard({ eff, t, onSel, onMore }) {
+  const turns = [...eff.turns].reverse()
+  const max = Math.max(1, ...eff.turns.map((x) => x.added))
+  const shown = turns.slice(0, 6)
+  return h('div', { className: 'clx-card clx-turnsum' },
+    h(CardHead, { t, icon: 'flow', title: t('sum.turnsCard'), meta: eff.turns.length ? fmt(t('ef.turn.count'), { n: eff.turns.length }) : null, more: onMore }),
+    eff.turns.length
+      ? h('div', { className: 'clx-etab clx-etab5' },
+        h('div', { className: 'clx-etab-head' },
+          h('span', null, t('ef.turn.turn')), h('span', null, t('ef.turn.steps')), h('span', null, t('ef.turn.added')), h('span', null, t('ef.turn.hit')), h('span', null, t('ef.turn.dur'))),
+        shown.map((tu) => h('button', { key: tu.turn, type: 'button', className: 'clx-etab-row', title: t('ef.viewStep'), onClick: () => onSel(tu.lastIdx) },
+          h('span', null, `T${tu.turn}`, tu.errs ? h('span', { className: 'err' }, ` · ${fmt(t('sum.errN'), { n: tu.errs })}`) : null),
+          h('span', null, String(tu.steps.length)),
+          h('span', { className: 'add' }, h('i', { style: { width: `${tu.added / max * 100}%` } }), h('b', null, fmtK(tu.added))),
+          h('span', { className: tu.hit !== null && tu.hit < 0.7 ? 'warn' : undefined }, tu.hit === null ? '—' : pct(tu.hit, 1, 0)),
+          h('span', null, tu.dur === null ? '—' : fmtDur(tu.dur)))),
+        turns.length > shown.length ? h('button', { className: 'clx-chipbtn clx-bmore', onClick: onMore }, fmt(t('sum.olderTurns'), { n: turns.length - shown.length })) : null)
+      : h('div', { className: 'clx-muted clx-tempty' }, t('ef.empty')))
 }
 
 /** Token 统计: where the billed tokens of the whole session went. */
 function TokenMixCard({ stats, t, compact = false, onMore = null, eff = null, className = '' }) {
   if (!stats) return h('div', { className: `clx-card ${className}` }, h(CardHead, { t, icon: 'donut', title: t('d.tok') }), h('div', { className: 'clx-muted' }, t('loading')))
   const total = usageTotal(stats.usage)
-  const mixSum = MIX_KEYS.reduce((a, k) => a + (stats.mix[k] || 0), 0) || 1
-  const parts = MIX_KEYS.map((k) => ({ k, label: t(`mix.${k}`), color: MIX_COLOR[k], v: stats.mix[k] || 0, sub: `≈${fmtK((stats.mix[k] || 0) / mixSum * total)}` })).sort((a, b) => b.v - a.v)
+  const parts = tokParts(stats, t)
   const hit = hitOf(stats.usage)
   // on the 请求效率 page the per-request figures join in, instead of a second card repeating input, output and hit rate
   const meta = [hit === null ? null : fmt(t('d.hitMeta'), { p: pct(hit, 1, 2) }), eff ? fmt(t('ef.meta'), { n: eff.tot.n, all: eff.all }) : null].filter(Boolean).join(' · ')
@@ -3167,39 +3522,12 @@ function TokenMixCard({ stats, t, compact = false, onMore = null, eff = null, cl
 function TimingCard({ stats, t, compact = false, onMore = null }) {
   if (!stats) return h('div', { className: 'clx-card' }, h(CardHead, { t, icon: 'gauge', title: t('d.time') }), h('div', { className: 'clx-muted' }, t('loading')))
   const T = stats.timing
-  const total = Math.max(T.active, TIME_KEYS.reduce((a, k) => a + (T[k] || 0), 0))
-  const n = { wait: T.requests, thinking: T.thinkBlocks, answer: T.answerBlocks, toolArgs: T.argBlocks, toolExec: T.execs, other: 0 }
-  const unit = { wait: 'd.times', thinking: 'd.blocks', answer: 'd.blocks', toolArgs: 'd.blocks', toolExec: 'd.times', other: '' }
-  const parts = TIME_KEYS.map((k) => ({ k, label: t(`time.${k}`), color: TIME_COLOR[k], v: T[k] || 0, sub: `${fmtDur(T[k] || 0)}${n[k] ? ` · ${fmt(t(unit[k]), { n: n[k] })}` : ''}` }))
-  const speed = T.genMs > 0 ? Math.round(T.outTok / (T.genMs / 1000)) : null
+  const { parts, total, speed } = timeParts(stats, t)
   return h('div', { className: 'clx-card' },
     h(CardHead, { t, icon: 'gauge', title: t('d.time'), meta: speed ? fmt(t('d.speed'), { n: speed }) : null, more: onMore }),
     h('div', { className: 'clx-bignum' }, h('b', null, fmtDur(T.active) || '0s'), h('span', { className: 'clx-muted' }, t('d.active'))),
     h(ShareBar, { parts, total, t, legend: !compact, height: compact ? 8 : 12 }),
     compact ? h(ShareLine, { parts, total }) : h('div', { className: 'clx-cardnote' }, t('d.timeNote')))
-}
-
-/** 当前上下文: what is in the window right now. */
-function CurrentCard({ data, t, onShowCat, onMore = null }) {
-  const [pick, setPick] = useState(null)
-  const [hov, setHov] = useState(null)
-  const s = summarize(data)
-  const m = data.measured || {}
-  const comp = s.comp
-  const cats = CATS.map((k) => ({ key: k, label: t(`c.${k}`), color: CAT_COLOR[k], ...(s.byCat[k] || { tokens: 0, raw: 0, count: 0 }) }))
-  const warn = comp && comp.thresholdTokens ? (s.used >= comp.thresholdTokens ? 2 : s.used >= comp.thresholdTokens * 0.85 ? 1 : 0) : 0
-  const usedAnim = useCountUp(s.used)
-  return h('div', { className: 'clx-card span2 clx-hero-card' },
-    h(CardHead, { t, icon: 'stats', title: t('d.current'), meta: [data.provider, data.model, data.reasoningEffort ? `(${data.reasoningEffort})` : null].filter(Boolean).join(' · '), more: onMore }),
-    h('div', { className: 'clx-hero' },
-      h(Ring, { ratio: s.win ? usedAnim / s.win : 0, size: 40, stroke: 5, warn }),
-      h('div', { className: 'clx-hero-main' },
-        h('div', null, h('span', { className: 'clx-hero-pct' }, fmtK(usedAnim)), h('span', { className: 'clx-sub' }, ` / ${fmtK(s.win)} tokens · ${pct(usedAnim, s.win)}`)),
-        h('div', { className: 'clx-muted', style: { fontSize: 11.5 } }, t(`pop.src.${m.usedSource || 'estimate'}`))),
-      comp && comp.auto && comp.thresholdTokens
-        ? h('div', { className: `clx-kvrow${warn ? ' clx-warn' : ''}` }, h('span', { className: 'k' }, t('ov.stat.left')), h('b', null, comp.remainingTokens > 0 ? fmtK(comp.remainingTokens) : t('pop.over')))
-        : null),
-    h(HeroBar, { cats, s, t, active: hov || pick, pick, onHover: setHov, onPick: (k) => { setPick(pick === k ? null : k); if (k !== 'free' && k !== 'buffer') onShowCat(k) } }))
 }
 
 /** Under the trend: the turn's user message, what entered the context, and what the model did. */
@@ -3223,103 +3551,6 @@ function StepBrief({ data, diff, t, onJump }) {
           h('i', { className: 'clx-dot', style: { background: CAT_COLOR[k] } }), ` ${t(`c.${k}`)} `, h('b', null, `+${fmtK(b.tok)}`), b.n > 1 ? ` ×${b.n}` : ''))
         : h('span', { className: 'clx-muted' }, t('d.bNone')))),
     h('div', { className: 'row' }, h('span', { className: 'k' }, t('d.bOut')), h('div', { className: 'tx' }, h(StepStory, { bd: data, st, t, onJump }))))
-}
-
-// ---- 上下文浏览器
-const BROWSE = [
-  { k: 'system', cats: ['system'] },
-  { k: 'tools', cats: [] },
-  { k: 'user', cats: ['user'] },
-  { k: 'inject', cats: ['injected', 'memory', 'summary', 'other'] },
-  { k: 'skill', cats: ['skills'] },
-  { k: 'assistant', cats: ['assistantText', 'reasoning', 'toolCalls'] },
-  { k: 'results', cats: ['toolResults'] },
-]
-const BROWSE_COLOR = { system: CAT_COLOR.system, tools: CAT_COLOR.systemTools, user: CAT_COLOR.user, inject: CAT_COLOR.injected, skill: CAT_COLOR.skills, assistant: CAT_COLOR.reasoning, results: CAT_COLOR.toolResults }
-const groupOfCat = Object.fromEntries(BROWSE.flatMap((g) => g.cats.map((c) => [c, g.k])))
-const AKINDS = ['thinking', 'tools', 'answer']
-const akindOf = (n) => ({ thinking: (n.split?.reasoning || 0) > 0, tools: (n.tools || []).length > 0, answer: (n.split?.assistantText || 0) > 0 })
-
-function BrowseItem({ n, t, sessionId, ctx, cwd, open, onToggle, focus }) {
-  const ref = useRef(null)
-  useEffect(() => { if (focus && ref.current) ref.current.scrollIntoView({ block: 'center', behavior: 'smooth' }) }, [focus])
-  const kinds = n.category in { assistantText: 1, reasoning: 1, toolCalls: 1 } ? akindOf(n) : null
-  return h('div', { className: `clx-bitem${open ? ' open' : ''}${focus ? ' focus' : ''}`, ref },
-    h('div', { className: 'clx-bitem-head', role: 'button', tabIndex: 0, onClick: onToggle, onKeyDown: (e) => { if (e.key === 'Enter') onToggle() } },
-      h(Chevron, { open }),
-      h('span', { className: 'seq' }, `#${n.seq}`),
-      n.turn !== undefined ? h('span', { className: 'turn' }, fmt(t('pv.turn'), { n: n.turn })) : null,
-      kinds ? h('span', { className: 'kinds' }, AKINDS.filter((k) => kinds[k]).map((k) => h('span', { key: k, className: `clx-chip k-${k}` }, t(`akind.${k}`)))) : null,
-      h('span', { className: 'tx' }, n.tool || (n.tools || []).length ? h('b', { className: 'clx-mrow-tool' }, `${n.tool || n.tools.join(', ')} `) : null, n.preview || '—'),
-      h('span', { className: 'tk' }, fmtK(n.tokensCal))),
-    open ? h('div', { className: 'clx-bitem-body' }, h(NodeDetail, { sessionId, seq: n.seq, t, ctx, cwd })) : null)
-}
-
-function ContextBrowser({ data, t, diff, onSel, sessionId, ctx, focus, browseRef, onMore = null }) {
-  const [openG, setOpenG] = useState({})
-  const [openI, setOpenI] = useState({})
-  const [q, setQ] = useState('')
-  const [akind, setAkind] = useState(null)
-  const [limit, setLimit] = useState({})
-  const atStep = diff && !diff.last
-  const nodes = useMemo(() => (data.nodes || []).filter((n) => !atStep || n.seq < diff.cut), [data.nodes, atStep, diff?.cut])
-  const prevCut = diff ? diff.prevCut : 0
-  const ql = q.trim().toLowerCase()
-  const match = (n) => !ql || `${n.preview || ''} ${n.tool || ''} ${(n.tools || []).join(' ')} #${n.seq}`.toLowerCase().includes(ql)
-  const groups = useMemo(() => BROWSE.map((g) => {
-    if (g.k === 'tools') {
-      const tools = data.tools || []
-      return { ...g, items: tools, tok: tools.reduce((a, x) => a + (x.tokens || 0), 0), added: 0, addedTok: 0 }
-    }
-    const items = nodes.filter((n) => groupOfCat[n.category] === g.k)
-    const add = diff ? items.filter((n) => n.seq >= prevCut) : []
-    return { ...g, items, tok: items.reduce((a, n) => a + n.tokensCal, 0), added: add.length, addedTok: add.reduce((a, n) => a + n.tokensCal, 0) }
-  }), [nodes, data.tools, prevCut, diff])
-  const total = groups.reduce((a, g) => a + g.tok, 0) || 1
-  // a jump opens the group and the item it points at
-  useEffect(() => {
-    if (focus === null || focus === undefined) return
-    const n = (data.nodes || []).find((x) => x.seq === focus)
-    if (!n) return
-    const g = groupOfCat[n.category]
-    if (g) { setOpenG((o) => ({ ...o, [g]: true })); setOpenI((o) => ({ ...o, [n.seq]: true })); setQ(''); setAkind(null) }
-  }, [focus])
-  const toggleG = (k) => setOpenG((o) => ({ ...o, [k]: !o[k] }))
-  const toggleI = (seq) => setOpenI((o) => ({ ...o, [seq]: !o[seq] }))
-  const st = diff?.cur.st
-  return h('div', { className: 'clx-card clx-browser', ref: browseRef },
-    h('div', { className: 'clx-card-head' },
-      h(CardTitle, { icon: 'messages', text: t('d.browser') }),
-      h('span', { className: 'clx-chead-meta' }, atStep ? fmt(t('flow.where'), { t: st.turn, s: st.step }) : t('d.now'), ` · ${fmt(t('sd.itemsN'), { n: nodes.length })}`),
-      atStep ? h('button', { className: 'clx-chipbtn', onClick: () => onSel(null) }, t('sd.backNow')) : null,
-      onMore ? h('button', { className: 'clx-more', onClick: onMore }, `${t('pg.more')} ›`) : null),
-    h('input', { className: 'clx-input clx-bsearch', placeholder: t('d.search'), value: q, onChange: (e) => setQ(e.target.value) }),
-    groups.map((g) => {
-      const open = !!openG[g.k] || (!!ql && g.k !== 'tools')
-      let items = g.k === 'tools' ? g.items.filter((x) => !ql || `${x.name} ${x.description || ''}`.toLowerCase().includes(ql)) : g.items.filter(match)
-      const kc = g.k === 'assistant' ? AKINDS.map((k) => [k, items.filter((n) => akindOf(n)[k]).length]) : null
-      if (g.k === 'assistant' && akind) items = items.filter((n) => akindOf(n)[akind])
-      if (ql && !items.length) return null
-      const lim = limit[g.k] || 40
-      const list = g.k === 'tools' ? items : [...items].reverse()
-      return h('div', { key: g.k, className: `clx-bgroup${open ? ' open' : ''}` },
-        h('div', { className: 'clx-bgroup-head', role: 'button', tabIndex: 0, onClick: () => toggleG(g.k), onKeyDown: (e) => { if (e.key === 'Enter') toggleG(g.k) } },
-          h(Chevron, { open }),
-          h('i', { className: 'clx-dot', style: { background: BROWSE_COLOR[g.k] } }),
-          h('span', { className: 'nm' }, t(`bg.${g.k}`)),
-          h('span', { className: 'n' }, fmtInt(ql ? items.length : g.items.length)),
-          g.added ? h('span', { className: 'delta up', title: t('d.sincePrev') }, `+${g.added} · +${fmtK(g.addedTok)}`) : null,
-          h('span', { className: 'bar' }, h('i', { style: { width: `${g.tok / total * 100}%`, background: BROWSE_COLOR[g.k] } })),
-          h('span', { className: 'pc' }, pct(g.tok, total, 1)),
-          h('b', { className: 'tk' }, fmtK(g.tok))),
-        open ? h('div', { className: 'clx-bgroup-body' },
-          kc ? h('div', { className: 'clx-bkinds' }, kc.map(([k, c]) => h('button', { key: k, className: `clx-chipbtn${akind === k ? ' on' : ''}`, 'aria-pressed': akind === k, onClick: () => setAkind(akind === k ? null : k) }, `${t(`akind.${k}`)} ${c}`))) : null,
-          g.k === 'tools'
-            ? list.slice(0, lim).map((x) => h(Disclosure, { key: x.name, head: h('span', { className: 'clx-btool' }, h('b', null, x.name), h('span', { className: 'clx-chip mute' }, x.server ? `mcp:${x.server}` : x.kind || 'tool'), h('span', { className: 'tx' }, x.description || ''), h('span', { className: 'tk' }, fmtK(x.tokens))) }, h(ToolDetail, { sessionId, name: x.name, t })))
-            : list.slice(0, lim).map((n) => h(BrowseItem, { key: n.seq, n, t, sessionId, ctx, cwd: data.cwd, open: !!openI[n.seq], onToggle: () => toggleI(n.seq), focus: focus === n.seq })),
-          list.length > lim ? h('button', { className: 'clx-chipbtn clx-bmore', onClick: () => setLimit((l) => ({ ...l, [g.k]: lim + 80 })) }, fmt(t('d.showMore'), { n: list.length - lim })) : null,
-          !list.length ? h('div', { className: 'clx-muted clx-tempty' }, t('d.empty')) : null) : null)
-    }))
 }
 
 // ---- 上下文事件
@@ -3414,6 +3645,22 @@ function ActivityCard({ stats, t, onJump, onMore }) {
 }
 
 /** 工具与命令 on the overview. */
+/** A short ranked list: name, a bar against the largest, the count; the rest folded into one line. */
+function RankList({ title, obj, n = 4, colorOf, t }) {
+  const all = (Object.entries(obj || {}) as [string, number][]).sort((a, b) => b[1] - a[1])
+  const top = all.slice(0, n)
+  const rest = all.slice(n)
+  const max = Math.max(1, ...top.map((x) => x[1]))
+  return h('div', { className: 'clx-rank' },
+    h('div', { className: 'sh' }, title),
+    top.length ? top.map(([k, v]) => h('div', { key: k, className: 'rk' },
+      h('code', { title: k }, k),
+      h('span', { className: 'b' }, h('i', { style: { width: `${v / max * 100}%`, background: colorOf(k) } })),
+      h('span', { className: 'n' }, fmtInt(v)))) : h('div', { className: 'clx-muted' }, '—'),
+    rest.length ? h('div', { className: 'rk more', title: rest.map(([k, v]) => `${k} ${v}`).join('\n') },
+      h('span', null, fmt(t('d.more'), { n: rest.length })), h('span', null), h('span', { className: 'n' }, fmtInt(rest.reduce((a, x) => a + x[1], 0)))) : null)
+}
+
 function ToolsSumCard({ data, stats, t, onMore }) {
   const calls = data.invocations || []
   const errs = calls.filter((x) => x.isError).length
@@ -3421,21 +3668,15 @@ function ToolsSumCard({ data, stats, t, onMore }) {
   const cFail = cmds.filter((c) => c.status === 'failed').length
   const cSlow = cmds.filter((c) => c.slow).length
   const cBg = cmds.filter((c) => c.background).length
-  const tools = topEntries(stats?.tools, 6)
-  const progs = topEntries(stats?.programs, 6)
   return h('div', { className: 'clx-card clx-toolsum' },
     h(CardHead, { t, icon: 'tools', title: t('pg.tools'), meta: fmt(t('ov.calls2'), { n: calls.length }), more: onMore }),
     h('div', { className: 'clx-kpis' },
       h(Kpi, { v: fmtInt(calls.length), k: t('d.calls'), sub: errs ? fmt(t('d.failN'), { n: errs }) : null, tone: errs ? 'warn' : '' }),
       h(Kpi, { v: fmtInt(cmds.length), k: t('d.cmds'), sub: cFail ? fmt(t('d.failN'), { n: cFail }) : null, tone: cFail ? 'warn' : '' }),
       h(Kpi, { v: `${fmtInt(cSlow)} / ${fmtInt(cBg)}`, k: t('pg.slowBg') })),
-    h('div', { className: 'clx-kvrow' }, h('span', { className: 'k' }, t('d.tools')),
-      h('span', { className: 'chips' }, tools.top.map(([n, v]) => h('span', { key: n, className: 'clx-chip' }, h('b', null, n), ` ${v}`)),
-        tools.rest ? h('span', { className: 'clx-chip mute' }, fmt(t('d.more'), { n: tools.rest })) : null)),
-    h('div', { className: 'clx-kvrow' }, h('span', { className: 'k' }, t('d.cmds')),
-      h('span', { className: 'chips' }, progs.top.map(([n, v]) => h('span', { key: n, className: 'clx-chip', style: { '--pc': progColor(n) } }, h('b', null, n), ` ${v}`)),
-        progs.rest ? h('span', { className: 'clx-chip mute' }, fmt(t('d.more'), { n: progs.rest })) : null,
-        !progs.top.length ? h('span', { className: 'clx-muted' }, '—') : null)))
+    h('div', { className: 'clx-rank2' },
+      h(RankList, { title: t('d.tools'), obj: stats?.tools, colorOf: () => CAT_COLOR.toolResults, t }),
+      h(RankList, { title: t('d.cmds'), obj: stats?.programs, colorOf: progColor, t })))
 }
 
 /** 诊断 · AI 分析 on the overview: the top findings, and the way into asking the model. */
@@ -3454,36 +3695,35 @@ function DiagSumCard({ data, s, series, flow, t, onJump, onPage }) {
 }
 
 // the second-level pages, in the order the overview links to them
-const PAGES = ['prompt', 'eff', 'runtime', 'policy', 'sources', 'tools', 'diag']
+const PAGES = ['prompt', 'eff', 'runtime', 'policy', 'sources', 'tools', 'diag', 'fleet']
 // AI 分析 shares the 诊断 page: each alone was one short card on an empty page
 const PAGE_ALIAS = { analyze: 'diag' }
 // where the diagnosis rows of the old tabs point to now
 const NAV_PAGE = { tools: 'tools', efficiency: 'eff', prompt: 'prompt', sources: 'sources', flow: 'runtime' }
 
 /** 概览: dsh-context-style cards; each one's 查看更多 opens its page. */
-function Overview({ data, flow, stats, t, ctx, sessionId, series, diff, onSel, jump, showCat, onPage, onFleet }) {
+function Overview({ data, flow, stats, fleet, t, ctx, sessionId, series, diff, onSel, jump, showCat, onPage }) {
   const s = summarize(data)
   const pickIdx = diff ? diff.idx : series.length - 1
+  const eff = useMemo(() => effStats(data, series, flow), [data, series, flow])
+  const lastDiff = useMemo(() => (series.length ? stepDiff(data, series, series.length - 1) : null), [data, series])
   const onShow = (what) => {
-    if (what === 'tools') onPage('tools')
-    else if (what === 'user') { const u = (data.nodes || []).filter((n) => n.category === 'user').pop(); if (u) jump(u.seq) }
-    else if (what === 'events') onPage('sources')
+    if (what === 'user') { const u = (data.nodes || []).filter((n) => n.category === 'user').pop(); if (u) jump(u.seq) }
   }
   return h('div', { className: 'clx-dash clx-sdash' },
-    h(StatsCard, { data, flow, stats, t, onFleet, onShow, ctx }),
-    // the window itself gets the wide column; billed tokens and time sit stacked beside it
-    h('div', { className: 'span2 clx-ovrow' },
-      h(CurrentCard, { data, t, onShowCat: showCat, onMore: () => onPage('policy') }),
-      h('div', { className: 'clx-ovstack' },
-        h(TokenMixCard, { stats, t, compact: true, onMore: () => onPage('eff') }),
-        h(TimingCard, { stats, t, compact: true, onMore: () => onPage('runtime') }))),
+    // counts, then the window, the bill and the clock as three bars that line up
+    h(SummaryCards, { data, flow, stats, t, onPage, onShow, onShowCat: showCat, ctx, eff, lastDiff }),
     h('div', { className: 'span2 clx-trendwrap' },
       h(StepTrend, { data, flow, t, onJump: jump, series, pickIdx, onSel, onMore: () => onPage('prompt') }),
       h(StepBrief, { data, diff, t, onJump: jump })),
-    h(ContextBrowser, { data, t, diff, onSel, sessionId, ctx, focus: null, browseRef: null, onMore: () => onPage('prompt') }),
-    h(ActivityCard, { stats, t, onJump: jump, onMore: () => onPage('sources') }),
-    h(ToolsSumCard, { data, stats, t, onMore: () => onPage('tools') }),
-    h(DiagSumCard, { data, s, series, flow, t, onJump: jump, onPage }))
+    // the three short summaries share one row, so no card stands next to empty space
+    h('div', { className: 'span2 clx-ov3' },
+      h(ToolsSumCard, { data, stats, t, onMore: () => onPage('tools') }),
+      h(DiagSumCard, { data, s, series, flow, t, onJump: jump, onPage }),
+      h(FleetSumCard, { data: fleet, t, onMore: () => onPage('fleet') })),
+    // the turns beside where the context came from; the window's parts are already in 上下文 above
+    h(TurnsCard, { eff, t, onSel, onMore: () => onPage('eff') }),
+    h(ActivityCard, { stats, t, onJump: jump, onMore: () => onPage('sources') }))
 }
 
 /** 诊断 · AI 分析: the findings, then the way to ask the model about this context. */
@@ -3499,7 +3739,7 @@ function DiagPage({ data, s, series, flow, t, sessionId, jump, onPage, preset, a
 }
 
 /** One second-level page: the full view of what its overview card summarizes. */
-function SubPage({ page, data, flow, stats, t, ctx, sessionId, liveKey, series, diff, onSel, jump, focus, preset, stepOnly, setStepOnly, askSeqs, setAskSeqs, onPage }) {
+function SubPage({ page, data, flow, stats, fleet, t, ctx, sessionId, liveKey, series, diff, onSel, jump, focus, preset, stepOnly, setStepOnly, askSeqs, setAskSeqs, onPage }) {
   const s = summarize(data)
   const ask = (seq) => { setAskSeqs((a) => (a.includes(seq) ? a : [...a, seq].slice(-6))); onPage('diag', { ai: true }) }
   switch (page) {
@@ -3510,7 +3750,8 @@ function SubPage({ page, data, flow, stats, t, ctx, sessionId, liveKey, series, 
     case 'runtime':
       return h('div', { className: 'clx-pgbody' }, h(TimingCard, { stats, t }), h(FlowTab, { sessionId, liveKey, bd: data, t, onJump: jump }))
     case 'policy':
-      return h('div', { className: 'clx-dash' }, h(CurrentCard, { data, t, onShowCat: (cat) => onPage('prompt', { cat }) }),
+      // the window's parts are the overview's 上下文 card; this page is how it compacts and how it is measured
+      return h('div', { className: 'clx-dash' },
         s.comp ? h(CompactionCard, { data, comp: s.comp, s, t }) : null, h(MeasureCard, { data, s, t }))
     case 'sources':
       return h('div', { className: 'clx-pgbody' },
@@ -3519,6 +3760,8 @@ function SubPage({ page, data, flow, stats, t, ctx, sessionId, liveKey, series, 
     case 'tools':
       // Tools already ends with the 命令执行 card
       return h(Tools, { data, t, sessionId, ctx, cwd: data.cwd, diff })
+    case 'fleet':
+      return h(FleetView, { data: fleet, bd: data, t, ctx, sessionId, jump, onOpenSelf: () => onPage(null) })
     case 'diag':
       return h(DiagPage, { data, s, series, flow, t, sessionId, jump, onPage, preset, askSeqs, setAskSeqs })
     default:
@@ -3726,110 +3969,234 @@ function useFleet(sessionId) {
   return { data, error: st.sid === sessionId ? st.error : null }
 }
 
-function AgentCard({ m, focus, sel, onSel, onOpen, t }) {
-  const win = m.contextWindow || 0
-  const span = (m.turnSpans || []).length ? (m.turnSpans[m.turnSpans.length - 1][1] - m.turnSpans[0][0]) : 0
-  const ms = MIX_KEYS.reduce((a, k) => a + (m.mix?.[k] || 0), 0) || 1
-  return h('div', { className: `clx-agent${m.id === focus ? ' cur' : ''}${sel === m.id ? ' sel' : ''}${m.running ? ' run' : ''}`, role: 'button', tabIndex: 0, onClick: () => onSel(sel === m.id ? null : m.id), title: m.id },
-    h('div', { className: 'tt' },
-      h('i', { className: `clx-live-dot${m.running ? ' on' : ''}`, style: { background: m.running ? 'var(--dsw-alias-state-success-primary)' : m.error ? 'var(--dsw-alias-state-error-primary)' : 'var(--dsw-alias-label-tertiary)' } }),
-      h('b', null, m.title || m.id),
-      m.id === focus ? h('span', { className: 'clx-chip' }, t('fl.current')) : null,
-      h('button', { className: 'clx-more', onClick: (e) => { e.stopPropagation(); onOpen(m.id) }, title: t('fl.open') }, '↗')),
-    h('div', { className: 'nums' },
-      h('span', null, h('b', null, fmtK(m.lastPrompt || 0)), win ? ` / ${fmtK(win)} · ${pct(m.lastPrompt || 0, win)}` : ''),
-      h('span', { className: 'clx-muted' }, [fmt(t('pv.steps'), { n: m.steps || 0 }), span ? fmtDur(span) : null].filter(Boolean).join(' · '))),
-    win ? h('div', { className: 'meter' }, h('i', { style: { width: `${Math.min(100, (m.lastPrompt || 0) / win * 100)}%` } })) : null,
-    h('div', { className: 'clx-share thin' }, MIX_KEYS.map((k) => (m.mix?.[k] ? h('span', { key: k, style: { width: `${m.mix[k] / ms * 100}%`, background: MIX_COLOR[k] } }) : null))),
-    h('div', { className: 'clx-muted foot' }, `${fmtK(usageTotal(m.usage))} · ${m.costKnown || m.priced ? fmtCny(m.cost) : '—'}`, m.error ? ` · ${t('fl.err')}` : ''))
-}
+const RUN_RE = /abort|cancel|interrupt/i
+const ERR_RE = /error|fail/i
+const hhmm = (v) => (v ? new Date(v).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }) : '')
+/** mnemon-review-cebfb91e06164322 → mnemon-review-cebf: enough to tell siblings apart. */
+const shortName = (s) => String(s || '').replace(/([0-9a-f]{4})[0-9a-f]{6,}$/i, '$1')
+const turnWord = (t, r) => (RUN_RE.test(r || '') ? t('fl.r.aborted') : ERR_RE.test(r || '') ? t('fl.r.error') : r === 'completed' ? t('fl.r.completed') : r || t('fl.r.running'))
+const turnTone = (r) => (RUN_RE.test(r || '') ? 'a' : ERR_RE.test(r || '') ? 'e' : '')
 
-function FleetPane(props) {
-  const { ctx, t } = props
-  useLocaleTick(ctx)
-  const sessionId = typeof props.sessionId === 'string' ? props.sessionId : ''
-  const { data, error } = useFleet(sessionId)
-  const [sel, setSel] = useState(null)
-  const [newest, setNewest] = useState(false)
-  const [hideQuiet, setHideQuiet] = useState(false)
-  const open = (id) => (id === sessionId && typeof props.openView === 'function'
-    ? props.openView(KIND, '')
-    : openSession(ctx, id, KIND, { label: t('tab.title'), title: data?.members?.find((m) => m.id === id)?.title }))
-  let body
-  if (!sessionId) body = h('div', { className: 'clx-muted' }, t('session.none'))
-  else if (!data) body = error ? h('div', { className: 'clx-err' }, fmt(t('failed'), { msg: error })) : h('div', { className: 'clx-muted' }, t('loading'))
-  else {
-    const members = data.members || []
-    const byId = new Map<string, any>(members.map((m) => [m.id, m]))
-    const tot = members.reduce((a, m) => a + usageTotal(m.usage), 0)
-    const cost = members.reduce((a, m) => a + (m.cost || 0), 0)
-    const notices = members.reduce((a, m) => a + (m.notices || []).length, 0)
-    const levels = []
-    for (const m of members) (levels[m.depth] = levels[m.depth] || []).push(m)
-    // timeline: one lane per agent over the family's whole lifetime
-    const t0 = Math.min(...members.map((m) => m.createdAt || m.turnSpans?.[0]?.[0] || Infinity))
-    const t1 = Math.max(...members.map((m) => m.lastTime || 0), t0 + 1)
-    // idle stretches (no agent in a turn for over 5 min) shrink to a fixed sliver so active work keeps its width
-    const GAP = 5 * 60000
-    const spans = members.flatMap((m) => (m.turnSpans || []).map((x) => [x[0], Math.max(x[0], x[1])]))
-    for (const m of members) { for (const c of m.children || []) if (c.createdAt) spans.push([c.createdAt, c.createdAt]); for (const n of m.notices || []) if (n.time) spans.push([n.time, n.time]) }
-    spans.sort((a, b) => a[0] - b[0])
-    const segs = []
-    for (const [a, b] of spans) { const last = segs[segs.length - 1]; if (last && a - last[1] <= GAP) last[1] = Math.max(last[1], b); else segs.push([a, b]) }
-    if (!segs.length) segs.push([t0, t1])
-    const activeMs = segs.reduce((a, x) => a + (x[1] - x[0]), 0) || 1
-    const BREAK = activeMs * 0.04
-    const span = activeMs + BREAK * (segs.length - 1)
-    const breaks = segs.slice(1).map((x, i) => ({ at: segs.slice(0, i + 1).reduce((a, y) => a + (y[1] - y[0]), 0) + BREAK * i + BREAK / 2, idle: x[0] - segs[i][1] }))
-    const virt = (v) => {
-      let off = 0
-      for (let i = 0; i < segs.length; i++) {
-        const [a, b] = segs[i]
-        if (v < a) return off - (i ? BREAK / 2 : 0)
-        if (v <= b) return off + (v - a)
-        off += (b - a) + BREAK
-      }
-      return span
+/**
+ * The family, the way trace viewers show it: the main agent's turns in order
+ * (not wall-clock time, which would squeeze sub-agents into slivers), each
+ * sub-agent placed after the turn it started in, then one row per sub-agent.
+ */
+function fleetModel(data) {
+  const members = data.members || []
+  const byId = new Map<string, any>(members.map((m) => [m.id, m]))
+  const root = byId.get(data.root) || members.find((m) => !m.parent) || members[0]
+  if (!root) return null
+  const spansOf = (m) => [...(m.turnSpans || [])].sort((a, b) => a[0] - b[0])
+  const rootSpans = spansOf(root)
+  const kids = members.filter((m) => m.id !== root.id).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))
+  const no = new Map(kids.map((m, i) => [m.id, i + 1]))
+  const branches = kids.map((m) => {
+    const p = byId.get(m.parent) || root
+    const ps = spansOf(p)
+    const entry = (p.children || []).find((c) => c.id === m.id) || {}
+    const at = m.createdAt || entry.createdAt || 0
+    const turn = entry.turn ?? [...ps].reverse().find((s) => s[0] <= at)?.[2]
+    const span = ps.find((s) => s[2] === turn)
+    const ms = spansOf(m)
+    const start = ms[0]?.[0] || at
+    const end = Math.max(ms[ms.length - 1]?.[1] || 0, m.lastTime || 0, start)
+    // a report lands in the turn running when it arrived, or else the next one
+    const reports = (p.notices || []).filter((n) => n.from === m.id).map((n) => ({ ...n, turn: (ps.find((s) => s[0] <= n.time && n.time <= s[1]) || ps.find((s) => s[0] >= n.time))?.[2] }))
+    const aborted = RUN_RE.test(m.lastTurnReason || '')
+    // cut short because the parent started its next turn right after
+    const cut = aborted ? ps.find((s) => s[0] >= start - 1000 && s[0] - end < 5000 && s[0] >= at) : null
+    return {
+      m, p, no: no.get(m.id), depth: Math.max(1, m.depth || 1), at, turn, after: span && at >= span[1] ? at - span[1] : null,
+      dur: end - start, reports, aborted, cut, err: !aborted && ERR_RE.test(m.lastTurnReason || ''),
+      abortedTurns: ms.filter((s) => RUN_RE.test(s[3] || '')).length, turns: ms.length, title: m.title || entry.label || m.id, name: shortName(entry.name || ''),
     }
-    const X = (v) => `${Math.max(0, Math.min(100, virt(v) / span * 100))}%`
-    let lanes = members.filter((m) => !sel || m.id === sel || m.parent === sel || byId.get(sel)?.parent === m.id)
-    if (hideQuiet) lanes = lanes.filter((m) => (m.turnSpans || []).length)
-    lanes = [...lanes].sort((a, b) => (newest ? (b.createdAt || 0) - (a.createdAt || 0) : (a.createdAt || 0) - (b.createdAt || 0)))
-    body = h('div', { className: 'clx-dash' },
-      h('div', { className: 'clx-card span2' }, h('div', { className: 'clx-tiles' },
-        h(Tile, { v: fmtInt(members.length), k: t('fl.agents') }),
-        h(Tile, { v: fmtInt(members.filter((m) => m.running).length), k: t('fl.running') }),
-        h(Tile, { v: fmtK(tot), k: t('fl.usage') }),
-        h(Tile, { v: fmtCny(cost), k: t('in.cost'), title: fmt(t('d.costTip'), { r: data.cnyPerUsd }) }),
-        h(Tile, { v: fmtInt(notices), k: t('fl.messages') }))),
-      h('div', { className: 'clx-card span2' },
-        h(CardHead, { t, icon: 'flow', title: t('fl.network'), meta: sel ? h('button', { className: 'clx-chipbtn', onClick: () => setSel(null) }, t('fl.clear')) : t('fl.netHint') }),
-        members.length <= 1 ? h('div', { className: 'clx-muted clx-tempty' }, t('fl.alone')) : null,
-        levels.map((lv, i) => h('div', { key: i, className: 'clx-level' },
-          i ? h('div', { className: 'clx-level-lbl clx-muted' }, fmt(t('fl.depth'), { n: i })) : null,
-          h('div', { className: 'clx-level-row' }, lv.map((m) => h(AgentCard, { key: m.id, m, focus: data.focus, sel, onSel: setSel, onOpen: open, t })))))),
-      h('div', { className: 'clx-card span2' },
-        h(CardHead, { t, icon: 'trend', title: t('fl.timeline'), meta: `${new Date(t0).toLocaleString()} → ${new Date(t1).toLocaleString()} · ${fmt(t('fl.active'), { d: fmtDur(activeMs) })}${breaks.length ? ` · ${fmt(t('fl.folded'), { n: breaks.length })}` : ''}` }),
-        h('div', { className: 'clx-chiprow' },
-          h('button', { className: `clx-chipbtn${!newest ? ' on' : ''}`, onClick: () => setNewest(false) }, t('fl.oldest')),
-          h('button', { className: `clx-chipbtn${newest ? ' on' : ''}`, onClick: () => setNewest(true) }, t('fl.newest')),
-          h('button', { className: `clx-chipbtn${hideQuiet ? ' on' : ''}`, 'aria-pressed': hideQuiet, onClick: () => setHideQuiet(!hideQuiet) }, t('fl.hideQuiet'))),
-        lanes.map((m) => h('div', { key: m.id, className: `clx-lane${m.id === data.focus ? ' cur' : ''}${sel === m.id ? ' sel' : ''}` },
-          h('button', { className: 'nm', onClick: () => setSel(sel === m.id ? null : m.id), title: m.id }, m.title || m.id),
-          h('div', { className: 'track' },
-            (m.turnSpans || []).map((s, i) => h('i', { key: i, className: `span${/abort|error/.test(s[3] || '') ? ' bad' : ''}`, style: { left: X(s[0]), width: `max(2px, calc(${X(s[1])} - ${X(s[0])}))` }, title: `${fmt(t('pv.turn'), { n: s[2] })} · ${fmtDur(s[1] - s[0])} · ${s[3]}` })),
-            (m.children || []).map((c, i) => h('span', { key: `c${i}`, className: 'mk spawn', style: { left: X(c.createdAt) }, title: `${t('fl.spawned')} · ${c.label || c.name || c.id}` })),
-            (m.notices || []).map((n, i) => h('span', { key: `n${i}`, className: 'mk notice', style: { left: X(n.time) }, title: `${t('fl.reported')} · ${byId.get(n.from)?.title || n.from} · ${n.summary}` })),
-            breaks.map((g, i) => h('span', { key: `g${i}`, className: 'gap', style: { left: `${g.at / span * 100}%` }, title: fmt(t('fl.idle'), { d: fmtDur(g.idle) }) })),
-            m.running ? h('span', { className: 'mk now', style: { left: X(data.now) } }) : null))),
-        h('div', { className: 'clx-ilg' }, h('i', { className: 'span' }), t('fl.lgTurn'), h('i', { className: 'span bad' }), t('fl.lgBad'), h('i', { className: 'spawn' }), t('fl.spawned'), h('i', { className: 'notice' }), t('fl.reported'), breaks.length ? h('i', { className: 'gap' }) : null, breaks.length ? t('fl.lgGap') : null)))
-  }
-  return h('div', { className: 'clx-pane clx-fleet notranslate', translate: 'no' }, h(Style),
-    h('div', { className: 'clx-toolbar' }, h('div', { className: 'clx-col clx-toolbar-in' }, h('b', { className: 'clx-pagetitle' }, t('fl.title')))),
-    h('main', { className: 'clx-main' }, h('div', { className: 'clx-col' }, body)))
+  })
+  // a sub-agent's own sub-agents follow it in the list
+  const under = (id) => branches.filter((b) => b.m.parent === id)
+  const tree = (b) => [b, ...under(b.m.id).flatMap(tree)]
+  const top = branches.filter((b) => b.p.id === root.id)
+  const order = top.flatMap(tree)
+  for (const b of branches) if (!order.includes(b)) order.push(b)
+  const delays = top.map((b) => b.after).filter((x) => x !== null)
+  return { root, rootSpans, branches, top, order, delays }
 }
 
-const FLEET_KIND = 'context-fleet'
+const isBad = (b) => !!(b.cut || b.aborted || b.err)
+
+function BranchPill({ b, t }) {
+  if (b.m.running) return h('span', { className: 'clx-fg-pill run' }, h('i', { className: 'clx-live-dot on' }), t('fl.stRun'))
+  if (b.cut) return h('span', { className: 'clx-fg-pill bad' }, fmt(t('fl.stCut'), { s: fmtDur(Math.max(1000, b.cut[0] - (b.at + b.dur))), t: b.cut[2] }))
+  if (b.aborted) return h('span', { className: 'clx-fg-pill bad' }, t('fl.stAbort'))
+  if (b.err) return h('span', { className: 'clx-fg-pill bad' }, t('fl.stErr'))
+  if (b.reports.length) {
+    const r = b.reports[0]
+    return h('span', { className: 'clx-fg-pill rep' }, r.turn !== undefined ? fmt(t('fl.stReport'), { t: r.turn }) : t('fl.stReportWait'))
+  }
+  return h('span', { className: 'clx-fg-pill' }, t('fl.stDone'))
+}
+
+const startWord = (b, t) => (b.turn === undefined ? hhmm(b.at) : b.after !== null ? fmt(t('fl.after'), { t: b.turn, d: fmtDur(b.after) || '0s' }) : fmt(t('fl.during'), { t: b.turn }))
+
+/** The main agent's turns in order, with a chip under the turn each sub-agent started after. */
+function FleetAxis({ model, t, sel, onSel }) {
+  const { rootSpans, top } = model
+  const at = new Map<number, any[]>()
+  const got = new Map<number, any[]>()
+  for (const b of top) {
+    if (b.turn !== undefined) at.set(b.turn, [...(at.get(b.turn) || []), b])
+    for (const r of b.reports) if (r.turn !== undefined && !(got.get(r.turn) || []).includes(b)) got.set(r.turn, [...(got.get(r.turn) || []), b])
+  }
+  return h('div', { className: 'clx-fax' },
+    h('div', { className: 'clx-fax-lab' }, h('span', null, t('fl.axMain')), h('span', null, t('fl.axKid'))),
+    h('div', { className: 'clx-fax-sc' }, rootSpans.map((s) => {
+      const g = got.get(s[2])
+      return h('div', { key: s[2], className: 'clx-fax-col' },
+        h('span', {
+          className: `tn ${turnTone(s[3])}${g ? ' got' : ''}`,
+          title: [`T${s[2]} · ${fmtDur(Math.max(0, s[1] - s[0]))} · ${turnWord(t, s[3])}`, g ? fmt(t('fl.got'), { who: g.map((b) => `#${b.no}`).join(' ') }) : null].filter(Boolean).join('\n'),
+        }, s[2]),
+        (at.get(s[2]) || []).map((b) => h('button', {
+          key: b.m.id, className: `chip${isBad(b) ? ' bad' : ''}${b.m.running ? ' run' : ''}${sel === b.m.id ? ' on' : ''}`,
+          title: `#${b.no} · ${startWord(b, t)}`, onClick: () => onSel(b.m.id),
+        }, `#${b.no}`)))
+    })))
+}
+
+/** One sub-agent in full: when, how long, what it cost, what it reported. */
+function BranchDetail({ b, t, onOpen, focus, onTurn }) {
+  const m = b.m
+  const win = m.contextWindow || 0
+  const total = usageTotal(m.usage)
+  const mixSum = MIX_KEYS.reduce((a, k) => a + (m.mix?.[k] || 0), 0) || 1
+  const parts = MIX_KEYS.map((k) => ({ k, label: t(`mix.${k}`), color: MIX_COLOR[k], v: m.mix?.[k] || 0, sub: `≈${fmtK((m.mix?.[k] || 0) / mixSum * total)}` }))
+  const row = (k, v) => (v === null || v === undefined || v === '' ? null : [h('dt', { key: `${k}k` }, k), h('dd', { key: `${k}v` }, v)])
+  return h('div', { className: 'clx-card clx-fl-detail' },
+    h('div', { className: 'clx-fl-dtitle' },
+      h('b', null, `#${b.no}`), h('span', { className: 'nm' }, b.title),
+      m.id === focus ? h('span', { className: 'clx-chip' }, t('fl.current')) : null),
+    h('dl', { className: 'clx-fl-dl' },
+      row(t('fl.colStart'), `${startWord(b, t)} · ${hhmm(b.at)}`),
+      row(t('fl.colDur'), [fmtDur(b.dur) || '0s', fmt(t('fl.turnsN'), { n: b.turns }), b.abortedTurns ? fmt(t('fl.abortedN'), { n: b.abortedTurns }) : null, m.timing?.active ? `${t('d.active')} ${fmtDur(m.timing.active)}` : null].filter(Boolean).join(' · ')),
+      row(t('fl.colSteps'), fmtInt(m.steps || 0)),
+      row(t('fl.colUse'), `${fmtK(total)} ${m.costKnown || m.priced ? fmtCny(m.cost) : ''}`.trim()),
+      row(t('fl.ctx'), m.lastPrompt ? `${fmtK(m.lastPrompt)}${win ? ` / ${fmtK(win)} · ${pct(m.lastPrompt, win)}` : ''}` : '—'),
+      row(t('fl.model'), [m.model, m.effort].filter(Boolean).join(' · ') || null),
+      row(t('fl.colResult'), h(BranchPill, { b, t }))),
+    total ? h(ShareBar, { parts, t, legend: false, height: 6 }) : null,
+    total ? h(ShareLine, { parts, n: 4 }) : null,
+    b.reports.map((r, i) => h('div', { key: i, className: 'clx-fg-report' },
+      h('b', null, t('fl.reportText')), ` ${hhmm(r.time)} `, r.turn !== undefined ? h('span', { className: 'clx-muted' }, fmt(t('fl.into'), { t: r.turn })) : null,
+      h('div', { className: 'tx' }, r.summary || '—'))),
+    h('div', { className: 'clx-fl-acts' },
+      m.id !== focus ? h('button', { className: 'clx-chipbtn', onClick: () => onOpen(m.id) }, `${t('fl.open')} ↗`) : null,
+      onTurn && b.turn !== undefined ? h('button', { className: 'clx-chipbtn', onClick: () => onTurn(b.turn) }, fmt(t('fl.seePrompt'), { t: b.turn })) : null),
+    h('div', { className: 'clx-muted clx-fg-id' }, m.id))
+}
+
+/** Agent 编队: the turn axis on top, the sub-agents as a table, the picked one beside it. */
+function FleetView({ data, bd, t, ctx, sessionId, onOpenSelf, jump }) {
+  const model = useMemo(() => (data ? fleetModel(data) : null), [data])
+  const focus = data?.focus || sessionId
+  const [pick, setPick] = useState(null)
+  if (!model || !model.branches.length) return h('div', { className: 'clx-card clx-muted clx-tempty' }, t('fl.alone'))
+  const { root, rootSpans, branches, top, order, delays } = model
+  const sel = (pick && branches.find((b) => b.m.id === pick))
+    || branches.find((b) => b.m.id === focus) || branches.find((b) => b.m.running) || branches.find((b) => b.reports.length) || order[0]
+  const openId = (id) => (id === sessionId ? onOpenSelf() : openSession(ctx, id, KIND, { label: t('tab.title'), title: data.members.find((m) => m.id === id)?.title }))
+  // the prompt page shows this session, so only its own turns can be opened there
+  const seqOfTurn = (n) => {
+    const nodes = bd?.nodes || []
+    return (nodes.find((x) => x.turn === n && x.category === 'user') || nodes.find((x) => x.turn === n))?.seq
+  }
+  const onTurn = sel.p.id === sessionId && jump && seqOfTurn(sel.turn) !== undefined ? (n) => jump(seqOfTurn(n)) : null
+  const kidTok = branches.reduce((a, b) => a + usageTotal(b.m.usage), 0)
+  const kidCost = branches.reduce((a, b) => a + (b.m.cost || 0), 0)
+  const rootTok = usageTotal(root.usage)
+  const running = branches.filter((b) => b.m.running).length
+  const reported = branches.filter((b) => b.reports.length).length
+  const cut = branches.filter((b) => b.cut || b.aborted).length
+  const titles = new Set(branches.map((b) => b.title))
+  const same = titles.size === 1 ? [...titles][0] : null
+  const lo = delays.length ? Math.min(...delays) : null
+  const hi = delays.length ? Math.max(...delays) : null
+  const pattern = delays.length === top.length && lo !== null
+    ? fmt(t('fl.pattern'), { d: fmtDur(lo) === fmtDur(hi) ? fmtDur(lo) : `${fmtDur(lo)}–${fmtDur(hi)}` }) : null
+  const maxDur = Math.max(1, ...branches.map((b) => b.dur))
+  const pickRow = (b) => ({ role: 'button', tabIndex: 0, onClick: () => setPick(b.m.id), onKeyDown: (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setPick(b.m.id) } } })
+  return h('div', { className: 'clx-pgbody clx-fleetpg' },
+    h('div', { className: 'clx-card' },
+      h('div', { className: `clx-fl-root${root.id === focus ? ' cur' : ''}` },
+        h('b', null, `${t('fl.main')} · ${root.title || root.id}`),
+        h('span', { className: 'clx-muted' }, [fmt(t('fl.turnsN'), { n: rootSpans.length || root.turns || 0 }), fmt(t('pv.steps'), { n: root.steps || 0 }), root.contextWindow ? `${t('fl.ctx')} ${fmtK(root.lastPrompt || 0)} / ${fmtK(root.contextWindow)}` : null].filter(Boolean).join(' · ')),
+        root.id === focus ? h('span', { className: 'clx-chip' }, t('fl.current')) : h('button', { className: 'clx-more', onClick: () => openId(root.id) }, `${t('fl.open')} ↗`)),
+      h('div', { className: 'clx-kpis' },
+        h(Kpi, { v: fmtInt(rootSpans.length || root.turns || 0), k: t('fl.mainTurns') }),
+        h(Kpi, { v: fmtInt(branches.length), k: t('fl.kids'), sub: running ? fmt(t('fl.runningN'), { n: running }) : null }),
+        h(Kpi, { v: fmtK(rootTok), k: t('fl.mainUse'), sub: root.costKnown || root.priced ? fmtCny(root.cost) : null }),
+        h(Kpi, { v: fmtK(kidTok), k: t('fl.kidUse'), sub: `${fmtCny(kidCost)} · ${fmt(t('fl.share'), { p: pct(kidTok, kidTok + rootTok, 1) })}` }),
+        h(Kpi, { v: fmtInt(reported), k: t('fl.reports') }),
+        cut ? h(Kpi, { v: fmtInt(cut), k: t('fl.cuts'), tone: 'warn' }) : null),
+      same || pattern ? h('div', { className: 'clx-muted clx-fg-note' }, [same ? fmt(t('fl.allNamed'), { n: same }) : null, pattern].filter(Boolean).join(' · ')) : null,
+      rootSpans.length ? h(FleetAxis, { model, t, sel: sel.m.id, onSel: setPick }) : null,
+      rootSpans.length ? h('div', { className: 'clx-fax-lg' },
+        h('span', null, h('i', { className: 'kid' }), t('fl.lgKid')),
+        h('span', null, h('i', { className: 'got' }), t('fl.lgGot')),
+        h('span', null, h('i', { className: 'ab' }), t('fl.lgAbort')),
+        h('span', null, h('i', { className: 'bad' }), t('fl.lgBad'))) : null),
+    h('div', { className: 'clx-fl2' },
+      h('div', { className: 'clx-card clx-fl-tbl' }, h('div', { className: 'clx-fl-grid' },
+        h('div', { className: 'clx-fl-tr hd' },
+          h('span', null, t('fl.colAgent')), h('span', null, t('fl.colStart')), h('span', null, t('fl.colDur')),
+          h('span', { className: 'num' }, t('fl.colSteps')), h('span', { className: 'num' }, t('fl.colUse')), h('span', null, t('fl.colResult'))),
+        order.map((b) => h('div', { key: b.m.id, className: `clx-fl-tr${b === sel ? ' on' : ''}${b.m.id === focus ? ' cur' : ''}`, ...pickRow(b) },
+          h('span', { className: 'who', style: { paddingLeft: (b.depth - 1) * 14 } },
+            b.depth > 1 ? h('span', { className: 'clx-muted' }, '└ ') : null,
+            h('b', null, `#${b.no}`), b.name ? h('code', null, b.name) : null, !same ? h('span', { className: 'nm' }, b.title) : null),
+          h('span', null, startWord(b, t)),
+          h('span', { className: 'dur' }, h('i', { className: isBad(b) ? 'bad' : b.m.running ? 'run' : undefined, style: { width: `${Math.max(3, b.dur / maxDur * 100)}%` } }), h('em', null, fmtDur(b.dur) || '0s')),
+          h('span', { className: 'num' }, fmtInt(b.m.steps || 0)),
+          h('span', { className: 'num' }, `${fmtK(usageTotal(b.m.usage))}${b.m.costKnown || b.m.priced ? ` · ${fmtCny(b.m.cost)}` : ''}`),
+          h('span', null, h(BranchPill, { b, t })))))),
+      h(BranchDetail, { b: sel, t, onOpen: openId, focus, onTurn })))
+}
+
+/** Agent 编队 on the overview: the counts, and a square per main-agent turn as on its page. */
+function FleetSumCard({ data, t, onMore }) {
+  const model = useMemo(() => (data ? fleetModel(data) : null), [data])
+  if (!model || !model.branches.length) return null
+  const { root, rootSpans, branches, top } = model
+  const kidTok = branches.reduce((a, b) => a + usageTotal(b.m.usage), 0)
+  const kidCost = branches.reduce((a, b) => a + (b.m.cost || 0), 0)
+  const reported = branches.filter((b) => b.reports.length).length
+  const cut = branches.filter((b) => b.cut || b.aborted).length
+  const running = branches.filter((b) => b.m.running).length
+  const kidAt = new Map<number, any>()
+  const gotAt = new Set<number>()
+  for (const b of top) {
+    if (b.turn !== undefined && !kidAt.has(b.turn)) kidAt.set(b.turn, b)
+    for (const r of b.reports) if (r.turn !== undefined) gotAt.add(r.turn)
+  }
+  return h('div', { className: 'clx-card clx-fleetsum' },
+    h(CardHead, { t, icon: 'flow', title: t('fl.title'), meta: null, more: onMore }),
+    h('div', { className: 'clx-kpis' },
+      h(Kpi, { v: fmtInt(branches.length), k: t('fl.kids'), sub: running ? fmt(t('fl.runningN'), { n: running }) : null }),
+      h(Kpi, { v: fmtK(kidTok), k: fmtCny(kidCost) })),
+    h('div', { className: 'clx-muted clx-fleetsum-sub' }, [`${t('fl.reports')} ${reported}`, cut ? `${t('fl.cuts')} ${cut}` : null].filter(Boolean).join(' · ')),
+    h('div', { className: 'clx-fleetsum-list' },
+      branches.slice(0, 3).map((b) => h('button', { key: b.no, type: 'button', className: 'clx-fsrow', onClick: onMore, title: b.title || b.name || '' },
+        h('span', { className: 'no' }, `#${b.no}`),
+        h('span', { className: 'nm' }, b.name || b.title || `#${b.no}`),
+        h(BranchPill, { b, t }),
+        h('span', { className: 'tk' }, fmtK(usageTotal(b.m.usage))))),
+      branches.length > 3 ? h('button', { type: 'button', className: 'clx-fsrow more', onClick: onMore }, fmt(t('fl.moreN'), { n: branches.length - 3 })) : null),
+    rootSpans.length ? h('div', { className: 'clx-fstrip', role: 'button', tabIndex: 0, onClick: onMore, title: root.title || '' },
+      rootSpans.map((sp) => {
+        const b = kidAt.get(sp[2])
+        const cls = b ? (b.cut || b.aborted || b.err ? 'bad' : 'kid') : gotAt.has(sp[2]) ? 'got' : ''
+        return h('i', { key: sp[2], className: `${cls}${turnTone(sp[3]) === 'a' ? ' ab' : ''}`, title: `T${sp[2]}${b ? ` · #${b.no}` : ''}` })
+      })) : null)
+}
 
 /** The nearest ancestor that scrolls. */
 function scrollParent(el) {
@@ -3900,6 +4267,7 @@ function DetailPane(props) {
   const live = data ? `${liveKey}|${data.logRevision}` : liveKey
   const { flow } = useFlow(sessionId, live)
   const stats = useStats(sessionId, live)
+  const { data: fleet } = useFleet(sessionId)
   const series = useStepSeries(data, flow)
   const [stepKey, setStepKey] = useState(null)
   const [askSeqs, setAskSeqs] = useState<number[]>([])
@@ -3925,8 +4293,6 @@ function DetailPane(props) {
   }
   // a category picked in the context bar: the full prompt, narrowed to that category
   const showCat = (cat) => goPage('prompt', { cat })
-  // the host hands every View an openView that switches tabs inside the open Conversation
-  const onFleet = () => (typeof props.openView === 'function' ? props.openView(FLEET_KIND, '') : openSession(ctx, sessionId, FLEET_KIND))
 
   let body
   if (!sessionId) body = h('div', { className: 'clx-muted' }, t('session.none'))
@@ -3940,8 +4306,8 @@ function DetailPane(props) {
     body = h(React.Fragment, null,
       error ? h('div', { className: 'clx-err', style: { fontSize: 12, marginBottom: 8 } }, fmt(t('failed'), { msg: error })) : null,
       page === null
-        ? h(Overview, { data, flow, stats, t, ctx, sessionId, series, diff, onSel, jump, showCat, onPage: goPage, onFleet })
-        : h(SubPage, { page, data, flow, stats, t, ctx, sessionId, liveKey: live, series, diff, onSel, jump, focus, preset, stepOnly, setStepOnly, askSeqs, setAskSeqs, onPage: goPage }))
+        ? h(Overview, { data, flow, stats, fleet, t, ctx, sessionId, series, diff, onSel, jump, showCat, onPage: goPage })
+        : h(SubPage, { page, data, flow, stats, fleet, t, ctx, sessionId, liveKey: live, series, diff, onSel, jump, focus, preset, stepOnly, setStepOnly, askSeqs, setAskSeqs, onPage: goPage }))
   }
   const s = data ? summarize(data) : null
   const toolbar = h('div', { className: 'clx-toolbar' }, h('div', { className: 'clx-col clx-toolbar-in' },
@@ -3980,17 +4346,6 @@ return {
       order: 25,
       label: () => t('tab.title'),
     }, Pane))
-
-    // The agent family of the conversation: its parent and every sub-agent, live.
-    function Fleet(props) {
-      return h(FleetPane, { ...props, ctx, t })
-    }
-    ctx.slots.inject('conversation.view', () => ctx.slots.register({
-      name: 'conversation.view',
-      id: FLEET_KIND,
-      order: 26,
-      label: () => t('fl.tab'),
-    }, Fleet))
 
     // 上下文洞察: a first-level sidebar page over every session.
     const PANEL = 'context-lens-insights'
